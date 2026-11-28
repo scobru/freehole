@@ -166,7 +166,8 @@ class WormholeCLI {
         if (warning) {
           if (this.spinner.isSpinning) {
             this.spinner.warn(chalk.yellow(message));
-            this.spinner.start(chalk.cyan('Continuing retrieval with resilient parity...'));
+            const isUploadWarning = status === WormholeStatus.FREENET_UPLOADING_CHUNKS || status === WormholeStatus.FREENET_PUBLISHING_MANIFEST;
+            this.spinner.start(chalk.cyan(isUploadWarning ? 'Continuing Freenet upload...' : 'Continuing retrieval with resilient parity...'));
           } else {
             console.log(chalk.yellow(message));
           }

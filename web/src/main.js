@@ -497,7 +497,7 @@ function handleStatusChange({ status, message, metadata, fileData, warning, fecR
       break;
     case WormholeStatus.FREENET_UPLOADING_CHUNKS:
     case WormholeStatus.FREENET_PUBLISHING_MANIFEST:
-      showStatus('send', 'info', message);
+      showStatus('send', warning ? 'warning' : 'info', message);
       break;
     case WormholeStatus.FREENET_RESOLVING_MANIFEST:
       showStatus('receive', 'info', message);

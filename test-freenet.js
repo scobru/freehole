@@ -8,6 +8,12 @@ import {
   toB64,
   fromB64,
   isFreenetAvailable,
+  isRetryablePutError,
+  putChunk,
+  sendViaFreenet,
+  getFreenetApi,
+  resetSocket,
+  _setWsApiFactoryForTesting,
   encodeFEC,
   decodeFEC,
 } from './web/src/shared/freenet.js';
@@ -92,6 +98,246 @@ try {
   console.log(`   Simulated loss of data shards #0 and #2 -> Restored payload bit-for-bit:`);
   console.log(`   "${new TextDecoder().decode(recoveredBytes)}"`);
   console.log('   ✅ Reed-Solomon FEC resilience verified.\n');
+
+  // Test 7: Upload timeout detection, retry, verification, deferred pass & socket lifecycle
+  console.log('7. Upload Timeout, Retry, Verification & Socket Lifecycle:');
+  assert.equal(isRetryablePutError(new Error('Freenet request timed out (15000ms)')), true);
+  assert.equal(isRetryablePutError(new Error('Request timeout')), true);
+  assert.equal(isRetryablePutError(new Error('Connection closed: 1006')), true);
+  assert.equal(isRetryablePutError(new Error('Freenet WebSocket closed')), true);
+  assert.equal(isRetryablePutError(new Error('Invalid contract state')), false);
+
+  try {
+    // 7a. putChunk retries on timeout ("Freenet request timed out") and succeeds
+    {
+      const store = new Map();
+      let putCalls = 0;
+      let socketResets = 0;
+      _setWsApiFactoryForTesting((_url, handler) => {
+        socketResets++;
+        const api = {
+          ws: { readyState: 1, close() { this.readyState = 3; } },
+          async put(req) {
+            putCalls++;
+            const addr = req.container.contract.key.encode();
+            if (putCalls <= 2) {
+              return new Promise(() => {}); // hang past timeoutMs
+            }
+            store.set(addr, Uint8Array.from(req.wrappedState));
+            return { key: req.container.contract.key };
+          },
+          async get(req) {
+            const addr = req.key.encode();
+            if (!store.has(addr)) throw new Error('Contract not found');
+            return { key: req.key, contract: null, state: Array.from(store.get(addr)) };
+          },
+          async update() {
+            throw new Error('Contract not found');
+          },
+        };
+        queueMicrotask(() => handler.onOpen());
+        return api;
+      });
+      await resetSocket(0);
+
+      const retriesSeen = [];
+      const payload = new TextEncoder().encode(`retry-chunk-${Date.now()}-${Math.random()}`);
+      const addr = await putChunk(payload, {
+        retries: 4,
+        timeoutMs: 25,
+        verifyTimeoutMs: 25,
+        backoffBaseMs: 5,
+        socketResetDelayMs: 0,
+        onRetry: (info) => retriesSeen.push(info.attempt),
+      });
+      assert.ok(addr.length > 20, 'putChunk returned chunk address after timeout retries');
+      assert.equal(putCalls, 3, 'putChunk retried twice after timeouts and succeeded on attempt 3');
+      assert.deepEqual(retriesSeen, [1, 2], 'onRetry fired for each retry attempt');
+      assert.ok(socketResets >= 3, 'socket was reset across timed-out attempts');
+    }
+
+    // 7b. putChunk succeeds immediately if verification getChunk finds PUT landed despite timeout
+    {
+      const store = new Map();
+      let putCalls = 0;
+      _setWsApiFactoryForTesting((_url, handler) => {
+        const api = {
+          ws: { readyState: 1, close() { this.readyState = 3; } },
+          async put(req) {
+            putCalls++;
+            const addr = req.container.contract.key.encode();
+            store.set(addr, Uint8Array.from(req.wrappedState));
+            return new Promise(() => {}); // simulate lost PUT ack after node stored it
+          },
+          async get(req) {
+            const addr = req.key.encode();
+            if (!store.has(addr)) throw new Error('Contract not found');
+            return { key: req.key, contract: null, state: Array.from(store.get(addr)) };
+          },
+        };
+        queueMicrotask(() => handler.onOpen());
+        return api;
+      });
+      await resetSocket(0);
+
+      const payload = new TextEncoder().encode(`landed-chunk-${Date.now()}-${Math.random()}`);
+      const addr = await putChunk(payload, {
+        retries: 3,
+        timeoutMs: 25,
+        verifyTimeoutMs: 25,
+        backoffBaseMs: 5,
+        socketResetDelayMs: 0,
+      });
+      assert.ok(store.has(addr), 'putChunk detected already-landed chunk via getChunk');
+      assert.equal(putCalls, 1, 'putChunk did not re-upload after getChunk confirmed storage');
+    }
+
+    // 7c. putChunk does NOT retry non-retryable errors
+    {
+      let putCalls = 0;
+      _setWsApiFactoryForTesting((_url, handler) => {
+        const api = {
+          ws: { readyState: 1, close() { this.readyState = 3; } },
+          async put() {
+            putCalls++;
+            throw new Error('Invalid contract state');
+          },
+          async get() {
+            throw new Error('Contract not found');
+          },
+        };
+        queueMicrotask(() => handler.onOpen());
+        return api;
+      });
+      await resetSocket(0);
+
+      const payload = new TextEncoder().encode(`fatal-chunk-${Date.now()}-${Math.random()}`);
+      await assert.rejects(
+        () =>
+          putChunk(payload, {
+            retries: 4,
+            timeoutMs: 25,
+            backoffBaseMs: 5,
+            socketResetDelayMs: 0,
+          }),
+        /Invalid contract state/
+      );
+      assert.equal(putCalls, 1, 'non-retryable error failed immediately without retries');
+    }
+
+    // 7d. sendViaFreenet defers a stubborn shard, uploads others, succeeds on deferred pass, and retries manifest publish
+    {
+      const store = new Map();
+      let stubbornAddr = null;
+      let stubbornAttempts = 0;
+      let manifestPutAttempts = 0;
+      const uploadEvents = [];
+
+      _setWsApiFactoryForTesting((_url, handler) => {
+        const api = {
+          ws: { readyState: 1, close() { this.readyState = 3; } },
+          async put(req) {
+            const addr = req.container.contract.key.encode();
+            const isSubscribe = Boolean(req.subscribe);
+            if (isSubscribe) {
+              manifestPutAttempts++;
+              if (manifestPutAttempts === 1) {
+                return new Promise(() => {}); // first manifest publish times out
+              }
+              store.set(addr, Uint8Array.from(req.wrappedState));
+              return { key: req.container.contract.key };
+            }
+            if (stubbornAddr === null) {
+              stubbornAddr = addr; // pin first shard as stubborn
+            }
+            if (addr === stubbornAddr) {
+              stubbornAttempts++;
+              if (stubbornAttempts <= 2) {
+                return new Promise(() => {}); // exhaust pass 0 (retries=2), recover in deferred pass
+              }
+            }
+            store.set(addr, Uint8Array.from(req.wrappedState));
+            return { key: req.container.contract.key };
+          },
+          async get(req) {
+            const addr = req.key.encode();
+            if (!store.has(addr)) throw new Error('Contract not found');
+            return { key: req.key, contract: null, state: Array.from(store.get(addr)) };
+          },
+          async update() {
+            throw new Error('Contract not found');
+          },
+        };
+        queueMicrotask(() => handler.onOpen());
+        return api;
+      });
+      await resetSocket(0);
+
+      // 600 KB -> 3 data shards + 1 parity shard (4 shards total at CHUNK_SIZE=256KB)
+      const fileBytes = new Uint8Array(600 * 1024);
+      for (let i = 0; i < fileBytes.length; i += 257) {
+        fileBytes[i] = (i * 31) & 0xff;
+      }
+
+      const sendRes = await sendViaFreenet({
+        file: fileBytes,
+        filename: 'deferred-test.bin',
+        size: fileBytes.byteLength,
+        type: 'application/octet-stream',
+        code: '99-test-shard',
+        putTimeoutMs: 25,
+        passPutRetries: 2,
+        finalPassPutRetries: 3,
+        deferredPasses: 2,
+        deferredPassDelayMs: 5,
+        backoffBaseMs: 5,
+        verifyTimeoutMs: 20,
+        socketResetDelayMs: 0,
+        onStatusChange: (evt) => uploadEvents.push(evt),
+      });
+
+      assert.equal(sendRes.manifest.chunks.length, sendRes.manifest.totalChunks);
+      assert.equal(sendRes.manifest.chunks[0], stubbornAddr, 'deferred shard kept exact position 0 in manifest.chunks');
+      assert.ok(new Set(sendRes.manifest.chunks).size === sendRes.manifest.totalChunks, 'all shard addresses stored');
+      assert.equal(stubbornAttempts, 3, 'stubborn shard failed 2 attempts in pass 0 and succeeded on deferred pass');
+      assert.equal(manifestPutAttempts, 2, 'manifest publish retried after timeout and succeeded');
+      assert.ok(
+        uploadEvents.some((e) => e.warning === true && /deferring/i.test(e.message)),
+        'emitted warning status when deferring timed-out shard'
+      );
+    }
+
+    // 7e. Stale onClose from an earlier reset socket does not clear a newer apiPromise
+    {
+      const handlers = [];
+      let connCount = 0;
+      _setWsApiFactoryForTesting((_url, handler) => {
+        connCount++;
+        handlers.push(handler);
+        const api = {
+          id: connCount,
+          ws: { readyState: 1, close() { this.readyState = 3; } },
+        };
+        queueMicrotask(() => handler.onOpen());
+        return api;
+      });
+      await resetSocket(0);
+
+      const first = await getFreenetApi();
+      await resetSocket(0);
+      const second = await getFreenetApi();
+      assert.notEqual(first.id, second.id, 'resetSocket opens a fresh connection');
+
+      // Simulate late close from first socket
+      handlers[0].onClose();
+      const afterStaleClose = await getFreenetApi();
+      assert.equal(afterStaleClose.id, second.id, 'stale onClose did not clobber active connection');
+    }
+  } finally {
+    _setWsApiFactoryForTesting(null);
+    await resetSocket(0);
+  }
+  console.log('   ✅ Upload timeout, retry, verification & socket lifecycle verified.\n');
 
   console.log('🎉 All Wormhole Freenet tests passed successfully!\n');
 } catch (err) {

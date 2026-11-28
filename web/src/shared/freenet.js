@@ -29,10 +29,32 @@ const isNode =
   typeof window === 'undefined';
 
 export const CHUNK_SIZE = 256 * 1024; // 256 KB per chunk
-const PUT_TIMEOUT_MS = 15000;
+const PUT_TIMEOUT_MS = 30000;
 const GET_TIMEOUT_MS = 20000;
+const CONNECT_TIMEOUT_MS = 10000;
+const VERIFY_TIMEOUT_MS = 5000;
 const PUT_RETRIES = 5;
+const PASS_PUT_RETRIES = 3;
+const DEFERRED_PASSES = 2;
+const DEFERRED_PASS_DELAY_MS = 3000;
+const MAX_BACKOFF_MS = 16000;
 const GET_CONCURRENCY = 6;
+
+const RETRYABLE_PUT_ERROR_RE =
+  /timed?\s*out|connection closed|websocket closed|websocket|not open|closing or closed|invalidstateerror|socket|disconnected|broken pipe|econnreset|econnrefused|etimedout|channel closed/i;
+
+export function isRetryablePutError(err) {
+  return RETRYABLE_PUT_ERROR_RE.test(String(err?.message || err));
+}
+
+let wsApiFactory = (url, handler, authToken) => new FreenetWsApi(url, handler, authToken);
+
+export function _setWsApiFactoryForTesting(factory) {
+  wsApiFactory =
+    typeof factory === 'function'
+      ? factory
+      : (url, handler, authToken) => new FreenetWsApi(url, handler, authToken);
+}
 
 function getWsUrl() {
   const loc = typeof globalThis.location !== 'undefined' ? globalThis.location : null;
@@ -45,12 +67,39 @@ function getWsUrl() {
 }
 
 let apiPromise = null;
+let activeApi = null;
 export const updateListeners = new Set();
 
 export function getFreenetApi() {
-  if (apiPromise) return apiPromise;
-  apiPromise = new Promise((resolve, reject) => {
+  if (apiPromise) {
+    if (activeApi?.ws && activeApi.ws.readyState >= 2) {
+      apiPromise = null;
+      activeApi = null;
+    } else {
+      return apiPromise;
+    }
+  }
+
+  let currentPromise;
+  currentPromise = new Promise((resolve, reject) => {
     const url = getWsUrl();
+    let api = null;
+    let settled = false;
+    const connectTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (apiPromise === currentPromise) {
+        apiPromise = null;
+        activeApi = null;
+      }
+      try {
+        api?.ws?.close?.();
+      } catch {
+        // ignore close error on connect timeout
+      }
+      reject(new Error(`Freenet WebSocket connect timed out (${CONNECT_TIMEOUT_MS}ms)`));
+    }, CONNECT_TIMEOUT_MS);
+
     const handler = {
       onContractPut() {},
       onContractGet() {},
@@ -71,36 +120,70 @@ export function getFreenetApi() {
         console.error('[Freenet] WS Error:', e?.cause || e);
       },
       onOpen() {
+        clearTimeout(connectTimer);
+        if (settled) return;
+        settled = true;
         resolve(api);
       },
       onClose() {
-        apiPromise = null;
+        clearTimeout(connectTimer);
+        if (apiPromise === currentPromise) {
+          apiPromise = null;
+          activeApi = null;
+        }
+        if (settled) return;
+        settled = true;
         reject(new Error('Freenet WebSocket closed'));
       },
     };
-    const api = new FreenetWsApi(url, handler, '');
+
+    try {
+      api = wsApiFactory(url, handler, '');
+      if (apiPromise === currentPromise) {
+        activeApi = api;
+      }
+    } catch (err) {
+      clearTimeout(connectTimer);
+      if (apiPromise === currentPromise) {
+        apiPromise = null;
+        activeApi = null;
+      }
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    }
   });
+
+  apiPromise = currentPromise;
   return apiPromise;
 }
 
-export async function resetSocket() {
-  try {
-    const a = await getFreenetApi();
-    if (a && a.ws && typeof a.ws.close === 'function') {
-      a.ws.close();
-    }
-  } catch (_) {}
+export async function resetSocket(settleMs = 200) {
+  const prevApi = activeApi;
   apiPromise = null;
-  await new Promise((r) => setTimeout(r, 200));
+  activeApi = null;
+  try {
+    if (prevApi?.ws && typeof prevApi.ws.close === 'function') {
+      prevApi.ws.close();
+    }
+  } catch {
+    // ignore close error
+  }
+  if (settleMs > 0) {
+    await new Promise((r) => setTimeout(r, settleMs));
+  }
 }
 
-const withTimeout = (p, ms) =>
-  Promise.race([
+const withTimeout = (p, ms) => {
+  let timer;
+  return Promise.race([
     p,
-    new Promise((_, rej) =>
-      setTimeout(() => rej(new Error(`Freenet request timed out (${ms}ms)`)), ms)
-    ),
-  ]);
+    new Promise((_, rej) => {
+      timer = setTimeout(() => rej(new Error(`Freenet request timed out (${ms}ms)`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+};
 
 export async function isFreenetAvailable(timeoutMs = 1500) {
   return new Promise((resolve) => {
@@ -226,7 +309,17 @@ export async function getChannelWasm() {
 const chunkKeys = new Map();
 const knownChunks = new Set();
 
-export async function putChunk(content) {
+export async function putChunk(content, options = {}) {
+  const {
+    retries = PUT_RETRIES,
+    timeoutMs = PUT_TIMEOUT_MS,
+    verifyTimeoutMs = VERIFY_TIMEOUT_MS,
+    backoffBaseMs = 1000,
+    maxBackoffMs = MAX_BACKOFF_MS,
+    socketResetDelayMs = 200,
+    onRetry = null,
+  } = options;
+
   const bytes = content instanceof Uint8Array ? content : new Uint8Array(content);
   const { code, codeHash } = await getChunkWasm();
   const params = blake3(bytes);
@@ -257,19 +350,33 @@ export async function putChunk(content) {
             new RelatedContractsT()
           )
         ),
-        PUT_TIMEOUT_MS
+        timeoutMs
       );
       break;
     } catch (err) {
       if (/already stored|duplicate/i.test(String(err))) break;
-      if (!/timeout/i.test(String(err))) throw err;
-      await resetSocket();
+      if (!isRetryablePutError(err)) throw err;
+      await resetSocket(socketResetDelayMs);
       try {
-        await withTimeout(getChunk(addr), 5000); // the put may have landed despite the timeout
+        await getChunk(addr, verifyTimeoutMs); // the put may have landed despite the timeout
         break;
-      } catch (_) {
-        if (attempt >= PUT_RETRIES) throw new Error(`Freenet did not accept chunk ${addr} after ${attempt} attempts`);
-        await new Promise((r) => setTimeout(r, 1000 * 2 ** (attempt - 1)));
+      } catch (probeErr) {
+        if (isRetryablePutError(probeErr)) {
+          await resetSocket(socketResetDelayMs);
+        }
+        if (attempt >= retries) {
+          const finalErr = new Error(
+            `Freenet chunk ${addr} timed out after ${attempt} attempts (${err.message || err})`
+          );
+          finalErr.retryable = true;
+          finalErr.cause = err;
+          throw finalErr;
+        }
+        const delayMs = Math.min(backoffBaseMs * 2 ** (attempt - 1), maxBackoffMs);
+        onRetry?.({ attempt, maxRetries: retries, delayMs, addr, error: err });
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
       }
     }
   }
@@ -278,7 +385,7 @@ export async function putChunk(content) {
   return addr;
 }
 
-export async function getChunk(addr) {
+export async function getChunk(addr, timeoutMs = GET_TIMEOUT_MS) {
   const client = await getFreenetApi();
   let key = chunkKeys.get(addr);
   if (!key) {
@@ -287,7 +394,7 @@ export async function getChunk(addr) {
 
   const res = await withTimeout(
     client.get(new GetRequest(key, false)),
-    GET_TIMEOUT_MS
+    timeoutMs
   );
 
   if (res.key?.codePart && res.key.codePart()?.length === 32) {
@@ -309,52 +416,97 @@ export async function getChannelKey(code) {
   return new ContractKey(instanceId, codeHash);
 }
 
-export async function publishChannel(code, stateData) {
-  const client = await getFreenetApi();
+export async function publishChannel(code, stateData, options = {}) {
+  const {
+    retries = PUT_RETRIES,
+    timeoutMs = PUT_TIMEOUT_MS,
+    verifyTimeoutMs = VERIFY_TIMEOUT_MS,
+    backoffBaseMs = 1000,
+    maxBackoffMs = MAX_BACKOFF_MS,
+    socketResetDelayMs = 200,
+    onRetry = null,
+  } = options;
+
   const { code: wasmCode, codeHash } = await getChannelWasm();
   const params = deriveChannelParams(code);
   const key = await getChannelKey(code);
   const jsonBytes = Array.from(new TextEncoder().encode(JSON.stringify(stateData)));
 
-  // Try updating first; if not found, put it
-  try {
-    await withTimeout(
-      client.update(
-        new UpdateRequest(
-          key,
-          new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(jsonBytes))
-        )
-      ),
-      PUT_TIMEOUT_MS
-    );
-  } catch (e) {
-    // Contract probably doesn't exist yet, PUT it
-    const contract = new WasmContractV1(
-      new ContractCodeT(Array.from(wasmCode), Array.from(codeHash)),
-      Array.from(params),
-      key
-    );
-    await withTimeout(
-      client.put(
-        new PutRequest(
-          new ContractContainer(ContractType.WasmContractV1, contract),
-          jsonBytes,
-          new RelatedContractsT(),
-          true
-        )
-      ),
-      PUT_TIMEOUT_MS
-    );
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const client = await getFreenetApi();
+      // Try updating first; if not found, put it
+      try {
+        await withTimeout(
+          client.update(
+            new UpdateRequest(
+              key,
+              new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(jsonBytes))
+            )
+          ),
+          timeoutMs
+        );
+      } catch (updateErr) {
+        if (isRetryablePutError(updateErr)) {
+          await resetSocket(socketResetDelayMs);
+        }
+        const putClient = await getFreenetApi();
+        const contract = new WasmContractV1(
+          new ContractCodeT(Array.from(wasmCode), Array.from(codeHash)),
+          Array.from(params),
+          key
+        );
+        await withTimeout(
+          putClient.put(
+            new PutRequest(
+              new ContractContainer(ContractType.WasmContractV1, contract),
+              jsonBytes,
+              new RelatedContractsT(),
+              true
+            )
+          ),
+          timeoutMs
+        );
+      }
+      break;
+    } catch (err) {
+      if (/already stored|duplicate/i.test(String(err))) break;
+      if (!isRetryablePutError(err)) throw err;
+      await resetSocket(socketResetDelayMs);
+      try {
+        const existing = await getChannel(code, false, verifyTimeoutMs);
+        if (existing?.manifest && existing.manifest === stateData?.manifest) {
+          break;
+        }
+      } catch (probeErr) {
+        if (isRetryablePutError(probeErr)) {
+          await resetSocket(socketResetDelayMs);
+        }
+      }
+      if (attempt >= retries) {
+        const finalErr = new Error(
+          `Freenet channel publish timed out after ${attempt} attempts (${err.message || err})`
+        );
+        finalErr.retryable = true;
+        finalErr.cause = err;
+        throw finalErr;
+      }
+      const delayMs = Math.min(backoffBaseMs * 2 ** (attempt - 1), maxBackoffMs);
+      onRetry?.({ attempt, maxRetries: retries, delayMs, error: err });
+      if (delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
   }
 }
 
-export async function getChannel(code, subscribe = true) {
+export async function getChannel(code, subscribe = true, timeoutMs = GET_TIMEOUT_MS) {
   const client = await getFreenetApi();
   const key = await getChannelKey(code);
   try {
     const res = await withTimeout(
       client.get(new GetRequest(key, false, subscribe)),
-      GET_TIMEOUT_MS
+      timeoutMs
     );
     if (!res.state || res.state.length === 0) return null;
     const str = new TextDecoder().decode(Uint8Array.from(res.state));
@@ -453,6 +605,14 @@ export async function sendViaFreenet({
   code,
   onProgress = () => {},
   onStatusChange = () => {},
+  putTimeoutMs = PUT_TIMEOUT_MS,
+  passPutRetries = PASS_PUT_RETRIES,
+  finalPassPutRetries = PUT_RETRIES,
+  deferredPasses = DEFERRED_PASSES,
+  deferredPassDelayMs = DEFERRED_PASS_DELAY_MS,
+  backoffBaseMs = 1000,
+  verifyTimeoutMs = VERIFY_TIMEOUT_MS,
+  socketResetDelayMs = 200,
 }) {
   const subtle = getSubtleCrypto();
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -474,36 +634,100 @@ export async function sendViaFreenet({
     message: `Encrypting & uploading to Freenet (${totalShards} shards: ${numDataShards} data + ${numParityShards} parity)...`,
   });
 
-  const chunkAddrs = [];
-  for (let i = 0; i < totalShards; i++) {
+  const encryptShard = async (i) => {
     const shard = fecResult.shards[i];
-    const chunkPlain = shard.data;
     const chunkIv = makeChunkIv(baseIv, i);
-
-    const chunkEnc = new Uint8Array(
-      await subtle.encrypt({ name: 'AES-GCM', iv: chunkIv }, aesKey, chunkPlain)
+    return new Uint8Array(
+      await subtle.encrypt({ name: 'AES-GCM', iv: chunkIv }, aesKey, shard.data)
     );
+  };
 
-    const addr = await putChunk(chunkEnc);
-    chunkAddrs.push(addr);
-
-    const percent = Math.round(((i + 1) / totalShards) * 100);
-    const label = shard.isParity
+  const shardLabel = (i) =>
+    fecResult.shards[i].isParity
       ? `Parity ${i - numDataShards + 1}/${numParityShards}`
       : `Data ${i + 1}/${numDataShards}`;
 
-    onProgress({
-      progress: percent,
-      loaded: Math.min((i + 1) * fecResult.shardSize, fileSize),
-      total: fileSize,
-      chunkIndex: i + 1,
-      totalChunks: totalShards,
-    });
-    onStatusChange({
-      code,
-      status: 'freenet-uploading-chunks',
-      message: `Uploading Freenet shard ${i + 1}/${totalShards} [${label}] (${percent}%)`,
-    });
+  const chunkAddrs = new Array(totalShards);
+  let uploadedCount = 0;
+  let pending = Array.from({ length: totalShards }, (_, i) => i);
+
+  for (let pass = 0; pass <= deferredPasses && pending.length > 0; pass++) {
+    if (pass > 0) {
+      onStatusChange({
+        code,
+        status: 'freenet-uploading-chunks',
+        message: `Retrying ${pending.length} timed-out shard(s) (pass ${pass}/${deferredPasses})...`,
+      });
+      await resetSocket(socketResetDelayMs);
+      if (deferredPassDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, deferredPassDelayMs));
+      }
+    }
+
+    const deferred = [];
+    const failedFinal = [];
+    const retries = pass === deferredPasses ? finalPassPutRetries : passPutRetries;
+
+    for (const i of pending) {
+      const label = shardLabel(i);
+      try {
+        const chunkEnc = await encryptShard(i);
+        const addr = await putChunk(chunkEnc, {
+          retries,
+          timeoutMs: putTimeoutMs,
+          verifyTimeoutMs,
+          backoffBaseMs,
+          socketResetDelayMs,
+          onRetry: ({ attempt, maxRetries, delayMs }) => {
+            onStatusChange({
+              code,
+              status: 'freenet-uploading-chunks',
+              message: `Shard ${i + 1}/${totalShards} [${label}] timed out — retry ${attempt}/${maxRetries} in ${Math.round(delayMs / 1000)}s...`,
+            });
+          },
+        });
+
+        chunkAddrs[i] = addr;
+        uploadedCount++;
+        const percent = Math.round((uploadedCount / totalShards) * 100);
+
+        onProgress({
+          progress: percent,
+          loaded: Math.min(uploadedCount * fecResult.shardSize, fileSize),
+          total: fileSize,
+          chunkIndex: uploadedCount,
+          totalChunks: totalShards,
+        });
+        onStatusChange({
+          code,
+          status: 'freenet-uploading-chunks',
+          message: `Uploading Freenet shard ${uploadedCount}/${totalShards} [${label}] (${percent}%)`,
+        });
+      } catch (err) {
+        if ((err.retryable || isRetryablePutError(err)) && pass < deferredPasses) {
+          deferred.push(i);
+          onStatusChange({
+            code,
+            status: 'freenet-uploading-chunks',
+            warning: true,
+            message: `⚠️ Shard ${i + 1}/${totalShards} [${label}] timed out; deferring to retry queue (${deferred.length} deferred)`,
+          });
+        } else if (pass === deferredPasses && (err.retryable || isRetryablePutError(err))) {
+          failedFinal.push({ index: i, label, error: err });
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (failedFinal.length > 0) {
+      const firstErr = failedFinal[0].error;
+      throw new Error(
+        `Failed to upload ${failedFinal.length} shard(s) to Freenet after ${deferredPasses + 1} passes (${firstErr.message || firstErr})`
+      );
+    }
+
+    pending = deferred;
   }
 
   onStatusChange({
@@ -546,10 +770,28 @@ export async function sendViaFreenet({
     data: toB64(manifestEnc),
   };
 
-  await publishChannel(code, {
-    manifest: JSON.stringify(manifestEnvelope),
-    updated_at: Date.now(),
-  });
+  await publishChannel(
+    code,
+    {
+      manifest: JSON.stringify(manifestEnvelope),
+      updated_at: Date.now(),
+    },
+    {
+      retries: finalPassPutRetries,
+      timeoutMs: putTimeoutMs,
+      verifyTimeoutMs,
+      backoffBaseMs,
+      socketResetDelayMs,
+      onRetry: ({ attempt, maxRetries, delayMs }) => {
+        onStatusChange({
+          code,
+          status: 'freenet-publishing-manifest',
+          warning: true,
+          message: `⚠️ Publishing manifest timed out — retry ${attempt}/${maxRetries} in ${Math.round(delayMs / 1000)}s...`,
+        });
+      },
+    }
+  );
 
   onStatusChange({
     code,
