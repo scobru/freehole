@@ -589,7 +589,7 @@ function handleStatusChange({ status, message, metadata, fileData, warning, fecR
       setButtonLoading(elements.receiveButton, false);
       elements.sendButton.disabled = true;
       elements.receiveButton.disabled = false;
-      if (!isFreenetEnvironment()) {
+      if (!isFreenetEnvironment() && !downloadInfo) {
         window.setTimeout(resetUI, 4000);
       }
       break;
@@ -640,8 +640,7 @@ function handleStatusChange({ status, message, metadata, fileData, warning, fecR
       showStatus('receive', 'success', message, null, downloadInfo);
       state.transferInProgress = false;
       setButtonLoading(elements.receiveButton, false);
-      elements.receiveButton.disabled = true;
-      window.setTimeout(resetUI, 4000);
+      elements.receiveButton.disabled = false;
       break;
     }
     default:
