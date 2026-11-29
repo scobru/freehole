@@ -56,14 +56,46 @@ export function _setWsApiFactoryForTesting(factory) {
       : (url, handler, authToken) => new FreenetWsApi(url, handler, authToken);
 }
 
-function getWsUrl() {
-  const loc = typeof globalThis.location !== 'undefined' ? globalThis.location : null;
+export function isFreenetLocation(loc = globalThis.location) {
+  if (!loc) return false;
+  const pathname = typeof loc.pathname === 'string' ? loc.pathname : '';
+  const search = typeof loc.search === 'string' ? loc.search : '';
+  const hostname = typeof loc.hostname === 'string' ? loc.hostname : '';
+  return (
+    loc.port === '7509' ||
+    /\/v\d+\/contract\//.test(pathname) ||
+    search.includes('__sandbox=1') ||
+    hostname.endsWith('freenet') ||
+    loc.protocol === 'freenet:'
+  );
+}
+
+export function getWsUrl(loc = globalThis.location) {
   if (!loc) return new URL('ws://127.0.0.1:7509/v1/contract/command');
-  const isDefaultFreenet =
-    loc.port === '7509' || (loc.pathname && loc.pathname.includes('/v1/contract/'));
-  const host = isDefaultFreenet ? loc.host || '127.0.0.1:7509' : '127.0.0.1:7509';
-  const proto = loc.protocol === 'https:' ? 'wss' : 'ws';
-  return new URL(`${proto}://${host}/v1/contract/command`);
+  const isFreenet = isFreenetLocation(loc);
+  if (isFreenet && loc.host) {
+    const proto = loc.protocol === 'https:' ? 'wss' : 'ws';
+    return new URL(`${proto}://${loc.host}/v1/contract/command`);
+  }
+  return new URL('ws://127.0.0.1:7509/v1/contract/command');
+}
+
+export function resolveContractAssetUrl(assetFilename, loc = globalThis.location) {
+  const href = typeof loc?.href === 'string' ? loc.href : '';
+  if (href.startsWith('http://') || href.startsWith('https://')) {
+    try {
+      const parsed = new URL(href);
+      let pathname = parsed.pathname || '/';
+      if (/\/v\d+\/contract\/web\/[^/]+$/.test(pathname)) {
+        pathname += '/';
+      }
+      const base = pathname.replace(/[^/]*$/, '');
+      return `${parsed.origin}${base}${assetFilename}`;
+    } catch {
+      // fall through to relative path
+    }
+  }
+  return `./${assetFilename}`;
 }
 
 let apiPromise = null;
@@ -243,15 +275,7 @@ export async function getChunkWasm() {
     if (!found) throw new Error('chunk.wasm not found in contracts directory');
     code = new Uint8Array(fs.readFileSync(found));
   } else {
-    let u = './chunk.wasm';
-    if (typeof globalThis.location !== 'undefined' && globalThis.location.pathname) {
-      const base = globalThis.location.pathname.replace(/[^/]*$/, '');
-      const origin =
-        globalThis.location.origin && globalThis.location.origin !== 'null'
-          ? globalThis.location.origin
-          : '';
-      u = `${origin}${base}chunk.wasm`;
-    }
+    const u = resolveContractAssetUrl('chunk.wasm');
     const r = await fetch(u);
     if (!r.ok) throw new Error(`Cannot fetch chunk.wasm from ${u}: HTTP ${r.status}`);
     code = new Uint8Array(await r.arrayBuffer());
@@ -287,15 +311,7 @@ export async function getChannelWasm() {
     if (!found) throw new Error('wormhole_channel.wasm not found in contracts directory');
     code = new Uint8Array(fs.readFileSync(found));
   } else {
-    let u = './wormhole_channel.wasm';
-    if (typeof globalThis.location !== 'undefined' && globalThis.location.pathname) {
-      const base = globalThis.location.pathname.replace(/[^/]*$/, '');
-      const origin =
-        globalThis.location.origin && globalThis.location.origin !== 'null'
-          ? globalThis.location.origin
-          : '';
-      u = `${origin}${base}wormhole_channel.wasm`;
-    }
+    const u = resolveContractAssetUrl('wormhole_channel.wasm');
     const r = await fetch(u);
     if (!r.ok) throw new Error(`Cannot fetch wormhole_channel.wasm from ${u}: HTTP ${r.status}`);
     code = new Uint8Array(await r.arrayBuffer());
@@ -574,9 +590,10 @@ export function toB64(buf) {
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(bytes).toString('base64');
   }
+  const CHUNK = 0x8000;
   let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
   }
   return btoa(binary);
 }

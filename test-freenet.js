@@ -8,6 +8,9 @@ import {
   toB64,
   fromB64,
   isFreenetAvailable,
+  isFreenetLocation,
+  getWsUrl,
+  resolveContractAssetUrl,
   isRetryablePutError,
   putChunk,
   sendViaFreenet,
@@ -17,6 +20,17 @@ import {
   encodeFEC,
   decodeFEC,
 } from './web/src/shared/freenet.js';
+import {
+  SHELL_DOWNLOAD_MAX_BYTES,
+  REVOKE_DELAY_MS,
+  getShellTargetOrigin,
+  sanitizeShellFilename,
+  normalizeShellMimeType,
+  bytesToBase64,
+  canUseShellDownload,
+  triggerShellDownload,
+  triggerAnchorDownload,
+} from './web/src/shared/browser-download.js';
 import { generateCode } from './web/src/shared/wormhole-core.js';
 
 console.log('🧪 Starting Wormhole Freenet Test Suite...\n');
@@ -338,6 +352,153 @@ try {
     await resetSocket(0);
   }
   console.log('   ✅ Upload timeout, retry, verification & socket lifecycle verified.\n');
+
+  // Test 8: Freenet URL detection, WS/asset resolution & Firefox-safe downloads
+  console.log('8. Freenet URL Detection, Asset Resolution & Firefox-Safe Downloads:');
+
+  // 8a. isFreenetLocation
+  assert.equal(isFreenetLocation({ port: '7509', pathname: '/', search: '', hostname: '127.0.0.1', protocol: 'http:' }), true);
+  assert.equal(isFreenetLocation({ port: '', pathname: '/v1/contract/web/abc/', search: '', hostname: 'gw.example', protocol: 'https:' }), true);
+  assert.equal(isFreenetLocation({ port: '', pathname: '/v2/contract/web/abc/', search: '', hostname: 'gw.example', protocol: 'https:' }), true);
+  assert.equal(isFreenetLocation({ port: '', pathname: '/app/', search: '?__sandbox=1', hostname: 'gw.example', protocol: 'https:' }), true);
+  assert.equal(isFreenetLocation({ port: '', pathname: '/', search: '', hostname: 'portal.freenet', protocol: 'http:' }), true);
+  assert.equal(isFreenetLocation({ port: '', pathname: '/', search: '', hostname: 'example', protocol: 'freenet:' }), true);
+  assert.equal(isFreenetLocation({ port: '', pathname: '/', search: '', hostname: 'freehole.vercel.app', protocol: 'https:' }), false);
+
+  // 8b. getWsUrl
+  assert.equal(
+    getWsUrl({ port: '7509', host: '127.0.0.1:7509', pathname: '/v1/contract/web/abc/', search: '?__sandbox=1', hostname: '127.0.0.1', protocol: 'http:' }).toString(),
+    'ws://127.0.0.1:7509/v1/contract/command'
+  );
+  assert.equal(
+    getWsUrl({ port: '7509', host: 'localhost:7509', pathname: '/v1/contract/web/abc/', search: '', hostname: 'localhost', protocol: 'http:' }).toString(),
+    'ws://localhost:7509/v1/contract/command'
+  );
+  assert.equal(
+    getWsUrl({ port: '', host: 'gateway.example', pathname: '/v2/contract/web/abc/', search: '?__sandbox=1', hostname: 'gateway.example', protocol: 'https:' }).toString(),
+    'wss://gateway.example/v1/contract/command'
+  );
+  assert.equal(
+    getWsUrl({ port: '', host: 'freehole.vercel.app', pathname: '/', search: '', hostname: 'freehole.vercel.app', protocol: 'https:' }).toString(),
+    'ws://127.0.0.1:7509/v1/contract/command'
+  );
+
+  // 8c. resolveContractAssetUrl
+  assert.equal(
+    resolveContractAssetUrl('chunk.wasm', { href: 'http://127.0.0.1:7509/v1/contract/web/6d7GS576/?__sandbox=1' }),
+    'http://127.0.0.1:7509/v1/contract/web/6d7GS576/chunk.wasm'
+  );
+  assert.equal(
+    resolveContractAssetUrl('wormhole_channel.wasm', { href: 'https://gw.example/v2/contract/web/6d7GS576?__sandbox=1' }),
+    'https://gw.example/v2/contract/web/6d7GS576/wormhole_channel.wasm'
+  );
+  assert.equal(resolveContractAssetUrl('chunk.wasm', null), './chunk.wasm');
+
+  // 8d. Shell download helpers
+  assert.equal(getShellTargetOrigin({ href: 'http://127.0.0.1:7509/v1/contract/web/abc/?__sandbox=1' }), 'http://127.0.0.1:7509');
+  assert.equal(getShellTargetOrigin({ href: 'about:blank' }), '*');
+
+  assert.equal(sanitizeShellFilename('../../.secret\0/path\\file.bin'), 'file.bin');
+  assert.equal(sanitizeShellFilename('...'), 'download');
+  assert.equal(sanitizeShellFilename('a'.repeat(150)).length, 128);
+
+  assert.equal(normalizeShellMimeType('text/plain'), 'text/plain');
+  assert.equal(normalizeShellMimeType('application/pdf'), 'application/octet-stream');
+
+  const samplePayload = new Uint8Array(70 * 1024);
+  for (let i = 0; i < samplePayload.length; i++) samplePayload[i] = i & 0xff;
+  assert.equal(bytesToBase64(samplePayload), Buffer.from(samplePayload).toString('base64'));
+
+  assert.equal(canUseShellDownload(1024, { isFreenet: true, hasParent: true }), true);
+  assert.equal(canUseShellDownload(SHELL_DOWNLOAD_MAX_BYTES, { isFreenet: true, hasParent: true }), true);
+  assert.equal(canUseShellDownload(SHELL_DOWNLOAD_MAX_BYTES + 1, { isFreenet: true, hasParent: true }), false);
+  assert.equal(canUseShellDownload(1024, { isFreenet: false, hasParent: true }), false);
+  assert.equal(canUseShellDownload(1024, { isFreenet: true, hasParent: false }), false);
+
+  const postedMessages = [];
+  const sent = triggerShellDownload({
+    bytes: new Uint8Array([1, 2, 3, 4]),
+    filename: '../dir/..hello.txt',
+    mimeType: 'image/png',
+    parentWindow: {
+      postMessage(msg, targetOrigin) {
+        postedMessages.push({ msg, targetOrigin });
+      },
+    },
+    targetOrigin: 'http://127.0.0.1:7509',
+  });
+  assert.equal(sent, true);
+  assert.equal(postedMessages.length, 1);
+  assert.deepEqual(postedMessages[0], {
+    msg: {
+      __freenet_shell__: true,
+      type: 'download',
+      filename: 'hello.txt',
+      base64: Buffer.from([1, 2, 3, 4]).toString('base64'),
+      mimeType: 'application/octet-stream',
+    },
+    targetOrigin: 'http://127.0.0.1:7509',
+  });
+
+  // 8e. triggerAnchorDownload defers URL.revokeObjectURL
+  let clicked = false;
+  let appended = false;
+  let removed = false;
+  const revokedUrls = [];
+  const scheduledTimers = [];
+  const fakeLink = {
+    href: '',
+    download: '',
+    style: {},
+    parentNode: null,
+    click() {
+      clicked = true;
+    },
+  };
+  const fakeDoc = {
+    createElement(tag) {
+      assert.equal(tag, 'a');
+      return fakeLink;
+    },
+    body: {
+      appendChild(el) {
+        appended = true;
+        el.parentNode = this;
+      },
+      removeChild(el) {
+        removed = true;
+        el.parentNode = null;
+      },
+    },
+  };
+  const fakeUrlApi = {
+    createObjectURL() {
+      return 'blob:fake-url-1';
+    },
+    revokeObjectURL(u) {
+      revokedUrls.push(u);
+    },
+  };
+  const fakeSetTimeout = (fn, delay) => {
+    scheduledTimers.push({ fn, delay });
+    return 1;
+  };
+  const anchorUrl = triggerAnchorDownload(new Blob(['hi']), 'report.txt', {
+    doc: fakeDoc,
+    urlApi: fakeUrlApi,
+    setTimeoutFn: fakeSetTimeout,
+  });
+  assert.equal(anchorUrl, 'blob:fake-url-1');
+  assert.equal(clicked, true);
+  assert.equal(appended, true);
+  assert.equal(removed, true);
+  assert.equal(revokedUrls.length, 0, 'revokeObjectURL must NOT run synchronously');
+  assert.equal(scheduledTimers.length, 1);
+  assert.equal(scheduledTimers[0].delay, REVOKE_DELAY_MS);
+  scheduledTimers[0].fn();
+  assert.deepEqual(revokedUrls, ['blob:fake-url-1'], 'revokeObjectURL runs after deferred timer');
+
+  console.log('   ✅ Freenet URL detection, asset resolution & Firefox-safe downloads verified.\n');
 
   console.log('🎉 All Wormhole Freenet tests passed successfully!\n');
 } catch (err) {

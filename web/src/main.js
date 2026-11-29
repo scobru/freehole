@@ -1,5 +1,11 @@
 import { WormholeCore, WormholeStatus } from '@wormhole/core';
-import ZEN from 'zen';
+import { isFreenetLocation } from './shared/freenet.js';
+import {
+  canUseShellDownload,
+  getShellTargetOrigin,
+  triggerAnchorDownload,
+  triggerShellDownload,
+} from './shared/browser-download.js';
 import '../styles/wormhole.css';
 
 const RELAY_URL =
@@ -14,12 +20,39 @@ const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
 export function isFreenetEnvironment() {
   if (typeof window === 'undefined' || !window.location) return false;
-  return (
-    window.location.port === '7509' ||
-    window.location.pathname.includes('/v1/contract/') ||
-    window.location.hostname.endsWith('freenet') ||
-    window.location.protocol === 'freenet:'
-  );
+  return isFreenetLocation(window.location);
+}
+
+function postToFreenetShell(payload) {
+  if (
+    !isFreenetEnvironment() ||
+    typeof window === 'undefined' ||
+    !window.parent ||
+    window.parent === window
+  ) {
+    return false;
+  }
+  try {
+    window.parent.postMessage(
+      { __freenet_shell__: true, ...payload },
+      getShellTargetOrigin()
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function writeClipboardText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Sandboxed opaque-origin iframes fall back to the Freenet shell clipboard proxy
+  }
+  return postToFreenetShell({ type: 'clipboard', text });
 }
 
 let elements = null;
@@ -31,6 +64,7 @@ const state = {
   transferInProgress: false,
   currentCode: null,
   activeTab: 'send',
+  lastDownload: null,
 };
 
 function request(action, payload) {
@@ -69,18 +103,19 @@ async function getWormhole() {
 
     // In Freenet mode, Gun / Zen is not used: Freenet contracts and gateway are used exclusively
     if (!isFreenet) {
-      const zenInstance = ZEN;
-      if (zenInstance && typeof zenInstance === 'function') {
-        try {
+      try {
+        const zenMod = await import('zen');
+        const zenInstance = zenMod.default || zenMod.ZEN || zenMod;
+        if (zenInstance && typeof zenInstance === 'function') {
           const defaultPeers = ['https://delay.scobrudot.dev/zen'];
           const peerSet = new Set(defaultPeers);
           gunInstance = new zenInstance({
             peers: Array.from(peerSet),
             localStorage: false,
           });
-        } catch (e) {
-          console.warn('[Wormhole] Zen init notice:', e);
         }
+      } catch (e) {
+        console.warn('[Wormhole] Zen init notice:', e);
       }
     }
 
@@ -180,12 +215,14 @@ function wireEventListeners() {
     void connectToSender();
   });
 
-  // TuneCamp SDK Initialization
-  tc.getUser().then((user) => {
-    if (user) {
-      elements.btnFetchLab?.classList.remove('hidden');
-    }
-  });
+  // TuneCamp SDK Initialization (not applicable inside Freenet sandbox)
+  if (!isFreenetEnvironment()) {
+    tc.getUser().then((user) => {
+      if (user) {
+        elements.btnFetchLab?.classList.remove('hidden');
+      }
+    });
+  }
 
   elements.btnFetchLab?.addEventListener('click', async () => {
     setButtonLoading(elements.btnFetchLab, true, 'Loading library...');
@@ -273,7 +310,10 @@ async function copyCode() {
   const originalHTML = elements.copyCodeButton.innerHTML;
 
   try {
-    await navigator.clipboard.writeText(state.currentCode);
+    const copied = await writeClipboardText(state.currentCode);
+    if (!copied) {
+      throw new Error('Clipboard write unavailable');
+    }
     showStatus('send', 'success', 'Sync code copied to clipboard!');
 
     elements.copyCodeButton.innerHTML = `
@@ -472,7 +512,9 @@ async function connectToSender() {
   }
 
   const isFreenet = isFreenetEnvironment();
-  instance.receive(code, RELAY_URL, isFreenet ? 'freenet' : 'auto');
+  Promise.resolve(instance.receive(code, RELAY_URL, isFreenet ? 'freenet' : 'auto')).catch(
+    () => {}
+  );
 }
 
 function handleStatusChange({ status, message, metadata, fileData, warning, fecReport, stats }) {
@@ -533,19 +575,25 @@ function handleStatusChange({ status, message, metadata, fileData, warning, fecR
           : message
       );
       break;
-    case WormholeStatus.COMPLETED:
-      if (fileData?.blob) {
-        downloadBlob(fileData.blob, fileData.filename ?? 'download');
+    case WormholeStatus.COMPLETED: {
+      const downloadInfo = fileData?.blob
+        ? { blob: fileData.blob, filename: fileData.filename ?? 'download' }
+        : null;
+      if (downloadInfo) {
+        void downloadBlob(downloadInfo.blob, downloadInfo.filename);
       }
       const report = fecReport || fileData?.fecReport;
-      showStatus(state.activeTab, 'success', message, report);
+      showStatus(state.activeTab, 'success', message, report, downloadInfo);
+      state.transferInProgress = false;
       setButtonLoading(elements.sendButton, false);
       setButtonLoading(elements.receiveButton, false);
       elements.sendButton.disabled = true;
+      elements.receiveButton.disabled = false;
       if (!isFreenetEnvironment()) {
         window.setTimeout(resetUI, 4000);
       }
       break;
+    }
     case WormholeStatus.UNPINNING:
       showStatus('send', 'info', message);
       break;
@@ -582,14 +630,20 @@ function handleStatusChange({ status, message, metadata, fileData, warning, fecR
     case WormholeStatus.DECRYPTING:
       showStatus('receive', 'info', message);
       break;
-    case WormholeStatus.DOWNLOADED:
-      downloadBlob(fileData?.blob, fileData?.filename ?? 'download');
-      showStatus('receive', 'success', message);
+    case WormholeStatus.DOWNLOADED: {
+      const downloadInfo = fileData?.blob
+        ? { blob: fileData.blob, filename: fileData.filename ?? 'download' }
+        : null;
+      if (downloadInfo) {
+        void downloadBlob(downloadInfo.blob, downloadInfo.filename);
+      }
+      showStatus('receive', 'success', message, null, downloadInfo);
       state.transferInProgress = false;
       setButtonLoading(elements.receiveButton, false);
       elements.receiveButton.disabled = true;
       window.setTimeout(resetUI, 4000);
       break;
+    }
     default:
       if (message) {
         showStatus(state.activeTab, 'info', message);
@@ -602,7 +656,7 @@ function handleProgress({ progress }) {
   updateProgress(state.activeTab, progress);
 }
 
-function showStatus(tab, type, message, fecReport = null) {
+function showStatus(tab, type, message, fecReport = null, downloadInfo = null) {
   const statusContainer = elements.status[tab];
   if (!statusContainer) {
     return;
@@ -667,6 +721,29 @@ function showStatus(tab, type, message, fecReport = null) {
     alertDiv.appendChild(fecDiv);
   }
 
+  if (downloadInfo?.blob) {
+    const actionDiv = document.createElement('div');
+    actionDiv.className =
+      'mt-2 pt-2 border-t border-zinc-800/80 flex items-center justify-between gap-2';
+
+    const hintSpan = document.createElement('span');
+    hintSpan.className = 'text-[11px] text-zinc-400';
+    hintSpan.textContent = "If your browser didn't start the download automatically:";
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className =
+      'btn btn-xs bg-emerald-600 hover:bg-emerald-500 text-white border-none rounded-md px-2.5 shrink-0';
+    saveBtn.textContent = `Save ${downloadInfo.filename || 'file'}`;
+    saveBtn.addEventListener('click', () => {
+      void downloadBlob(downloadInfo.blob, downloadInfo.filename ?? 'download');
+    });
+
+    actionDiv.appendChild(hintSpan);
+    actionDiv.appendChild(saveBtn);
+    alertDiv.appendChild(actionDiv);
+  }
+
   statusContainer.appendChild(alertDiv);
 }
 
@@ -691,6 +768,7 @@ function resetUI() {
   state.selectedFile = null;
   state.transferInProgress = false;
   state.currentCode = null;
+  state.lastDownload = null;
 
   if (!elements) return;
 
@@ -730,19 +808,37 @@ function resetUI() {
   switchTab('send');
 }
 
-function downloadBlob(blob, filename) {
+async function downloadBlob(blob, filename) {
   if (!blob) {
     return;
   }
 
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename || 'download';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  const safeName = filename || 'download';
+  const isFreenet = isFreenetEnvironment();
+  const hasParent =
+    typeof window !== 'undefined' && Boolean(window.parent && window.parent !== window);
+
+  if (canUseShellDownload(blob.size, { isFreenet, hasParent })) {
+    try {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const sent = triggerShellDownload({
+        bytes,
+        filename: safeName,
+        mimeType: blob.type,
+        parentWindow: window.parent,
+        targetOrigin: getShellTargetOrigin(),
+      });
+      if (sent) {
+        state.lastDownload = { blob, filename: safeName };
+        return;
+      }
+    } catch (err) {
+      console.warn('[FreeHole] Freenet shell download proxy failed, falling back:', err);
+    }
+  }
+
+  triggerAnchorDownload(blob, safeName);
+  state.lastDownload = { blob, filename: safeName };
 }
 
 function getDomElements() {
@@ -831,7 +927,12 @@ function switchView(viewName) {
   });
 
   if (window.location.hash.replace('#', '') !== targetView) {
-    history.pushState(null, '', `#${targetView}`);
+    try {
+      history.pushState(null, '', `#${targetView}`);
+    } catch {
+      // Opaque-origin sandboxed iframes may throw SecurityError on pushState
+    }
+    postToFreenetShell({ type: 'hash', hash: `#${targetView}` });
   }
 
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -872,7 +973,10 @@ function setupCopyButtons() {
 
       const originalHTML = btn.innerHTML;
       try {
-        await navigator.clipboard.writeText(textToCopy);
+        const copied = await writeClipboardText(textToCopy);
+        if (!copied) {
+          throw new Error('Clipboard write unavailable');
+        }
         btn.classList.add('copied');
         btn.innerHTML = `
           <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
