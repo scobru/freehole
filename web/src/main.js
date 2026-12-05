@@ -589,7 +589,7 @@ function handleStatusChange({ status, message, metadata, fileData, warning, fecR
       setButtonLoading(elements.receiveButton, false);
       elements.sendButton.disabled = true;
       elements.receiveButton.disabled = false;
-      if (!isFreenetEnvironment() && !downloadInfo) {
+      if (!isFreenetEnvironment() && !downloadInfo && state.activeTab === 'send') {
         window.setTimeout(resetUI, 4000);
       }
       break;

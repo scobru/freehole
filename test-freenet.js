@@ -14,6 +14,8 @@ import {
   isRetryablePutError,
   putChunk,
   sendViaFreenet,
+  receiveViaFreenet,
+  getChannelKey,
   getFreenetApi,
   resetSocket,
   _setWsApiFactoryForTesting,
@@ -499,6 +501,148 @@ try {
   assert.deepEqual(revokedUrls, ['blob:fake-url-1'], 'revokeObjectURL runs after deferred timer');
 
   console.log('   ✅ Freenet URL detection, asset resolution & Firefox-safe downloads verified.\n');
+
+  // Test 9: Legacy Base64URL Manifest & Browser atob/btoa Compatibility
+  console.log('9. Legacy Base64URL Manifest & Browser atob/btoa Compatibility:');
+  const OriginalBuffer = globalThis.Buffer;
+  const originalBtoa = globalThis.btoa;
+  const zenToB64Url = (buf) =>
+    OriginalBuffer.from(buf)
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+
+  try {
+    // 9a. Force browser atob/btoa path by shadowing globalThis.Buffer
+    globalThis.Buffer = undefined;
+
+    const sampleBytes = new Uint8Array([0xfb, 0xff, 0xfe, 0x01, 0x02]);
+    const stdB64 = OriginalBuffer.from(sampleBytes).toString('base64'); // "+//+AQI="
+    const urlB64 = zenToB64Url(sampleBytes); // "-__-AQI"
+    assert.ok(urlB64.includes('-') && urlB64.includes('_') && !urlB64.includes('='));
+    assert.deepEqual(fromB64(stdB64), sampleBytes, 'fromB64 decodes standard base64 via atob');
+    assert.deepEqual(fromB64(urlB64), sampleBytes, 'fromB64 decodes unpadded base64url via atob');
+
+    const saltBytes = new Uint8Array([0xfb, 0xff, 0x3e, 0x3f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const ivBytes = new Uint8Array([0xfb, 0xff, 0x3e, 0x3f, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(fromB64(zenToB64Url(saltBytes)), saltBytes, 'fromB64 decodes 16-byte base64url salt');
+    assert.deepEqual(fromB64(zenToB64Url(ivBytes)), ivBytes, 'fromB64 decodes 12-byte base64url IV');
+
+    assert.throws(() => fromB64('abcde'), /Invalid base64 string length/);
+    assert.throws(() => fromB64(null), /Invalid base64 input/);
+
+    // 9b. Monkey-patch btoa like zen does and verify toB64 & bytesToBase64 still emit standard base64
+    globalThis.btoa = (bin) =>
+      originalBtoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+
+    const emittedFromFreenet = toB64(sampleBytes);
+    assert.equal(emittedFromFreenet, stdB64, 'toB64 normalizes monkey-patched btoa output to standard base64');
+    const emittedFromDownload = bytesToBase64(sampleBytes);
+    assert.equal(
+      emittedFromDownload,
+      stdB64,
+      'bytesToBase64 normalizes monkey-patched btoa output to standard base64'
+    );
+
+    // 9c. End-to-end receiveViaFreenet on a legacy base64url-encoded manifest without Buffer
+    globalThis.btoa = originalBtoa;
+    const legacyCode = '42-brave-star';
+    const legacyPlaintext = new TextEncoder().encode('Legacy base64url Freenet transfer payload!');
+    const legacyFec = encodeFEC(legacyPlaintext, { shardSize: 64 });
+    const legacySalt = new Uint8Array([0xfb, 0xff, 0x3e, 0x3f, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14]);
+    const legacyBaseIv = new Uint8Array([0xfb, 0xff, 0x3e, 0x3f, 10, 20, 30, 40, 50, 60, 70, 80]);
+    const legacyManifestIv = new Uint8Array([0xfb, 0xff, 0x3e, 0x3f, 11, 22, 33, 44, 55, 66, 77, 88]);
+    const legacyAesKey = await deriveKeyFromCode(legacyCode, legacySalt);
+
+    const store = new Map();
+    const { ContractKey } = await import('@freenetorg/freenet-stdlib');
+    const { blake3 } = await import('@noble/hashes/blake3.js');
+    const { code: chunkCode, codeHash: chunkCodeHash } = await getChunkWasm();
+
+    const chunkAddrs = [];
+    for (let i = 0; i < legacyFec.shards.length; i++) {
+      const chunkIv = new Uint8Array(12);
+      chunkIv.set(legacyBaseIv.subarray(0, 8), 0);
+      new DataView(chunkIv.buffer, 8, 4).setUint32(0, i, false);
+      const enc = new Uint8Array(
+        await crypto.subtle.encrypt({ name: 'AES-GCM', iv: chunkIv }, legacyAesKey, legacyFec.shards[i].data)
+      );
+      const params = blake3(enc);
+      const instanceId = blake3(new Uint8Array([...chunkCodeHash, ...params]));
+      const key = new ContractKey(instanceId, chunkCodeHash);
+      const addr = key.encode();
+      chunkAddrs.push(addr);
+      store.set(addr, enc);
+    }
+
+    const legacyManifest = {
+      v: 2,
+      filename: 'legacy-base64url.txt',
+      size: legacyPlaintext.byteLength,
+      type: 'text/plain',
+      lastModified: Date.now(),
+      chunkSize: legacyFec.shardSize,
+      totalChunks: legacyFec.totalShards,
+      fec: {
+        enabled: true,
+        k: legacyFec.k,
+        m: legacyFec.m,
+        total: legacyFec.totalShards,
+        originalSize: legacyPlaintext.byteLength,
+        shardSize: legacyFec.shardSize,
+      },
+      chunks: chunkAddrs,
+      salt: zenToB64Url(legacySalt),
+      iv: zenToB64Url(legacyBaseIv),
+      createdAt: Date.now(),
+    };
+
+    const manifestEnc = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: legacyManifestIv },
+        legacyAesKey,
+        new TextEncoder().encode(JSON.stringify(legacyManifest))
+      )
+    );
+    const legacyEnvelope = {
+      salt: zenToB64Url(legacySalt),
+      iv: zenToB64Url(legacyManifestIv),
+      data: zenToB64Url(manifestEnc),
+    };
+    assert.ok(legacyEnvelope.salt.includes('-') && legacyEnvelope.salt.includes('_') && !legacyEnvelope.salt.includes('='));
+    assert.ok(legacyEnvelope.iv.includes('-') && legacyEnvelope.iv.includes('_'));
+
+    const channelKey = await getChannelKey(legacyCode);
+    const channelStateBytes = new TextEncoder().encode(
+      JSON.stringify({ manifest: JSON.stringify(legacyEnvelope), updated_at: Date.now() })
+    );
+    store.set(channelKey.encode(), channelStateBytes);
+
+    _setWsApiFactoryForTesting((_url, handler) => {
+      const api = {
+        ws: { readyState: 1, close() { this.readyState = 3; } },
+        async get(req) {
+          const addr = req.key.encode();
+          if (!store.has(addr)) throw new Error('Contract not found');
+          return { key: req.key, contract: null, state: Array.from(store.get(addr)) };
+        },
+      };
+      queueMicrotask(() => handler.onOpen());
+      return api;
+    });
+    await resetSocket(0);
+
+    const received = await receiveViaFreenet(legacyCode);
+    assert.equal(received.filename, 'legacy-base64url.txt');
+    assert.deepEqual(received.data, legacyPlaintext, 'receiveViaFreenet restored legacy base64url transfer');
+  } finally {
+    globalThis.Buffer = OriginalBuffer;
+    globalThis.btoa = originalBtoa;
+    _setWsApiFactoryForTesting(null);
+    await resetSocket(0);
+  }
+  console.log('   ✅ Legacy base64url manifest & browser atob/btoa compatibility verified.\n');
 
   console.log('🎉 All Wormhole Freenet tests passed successfully!\n');
 } catch (err) {

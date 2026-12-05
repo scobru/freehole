@@ -71,7 +71,12 @@ export function bytesToBase64(bytes) {
   for (let i = 0; i < view.byteLength; i += CHUNK) {
     binary += String.fromCharCode.apply(null, view.subarray(i, i + CHUNK));
   }
-  return btoa(binary);
+  let encoded = btoa(binary).replace(/-/g, '+').replace(/_/g, '/');
+  const remainder = encoded.length % 4;
+  if (remainder > 1) {
+    encoded += '='.repeat(4 - remainder);
+  }
+  return encoded;
 }
 
 /**

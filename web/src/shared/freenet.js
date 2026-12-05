@@ -585,6 +585,21 @@ function makeChunkIv(baseIv, chunkIndex) {
   return iv;
 }
 
+export function normalizeBase64(str) {
+  if (typeof str !== 'string') {
+    throw new Error('Invalid base64 input');
+  }
+  let normalized = str.replace(/[\r\n\s]/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  const remainder = normalized.length % 4;
+  if (remainder === 1) {
+    throw new Error('Invalid base64 string length');
+  }
+  if (remainder > 0) {
+    normalized += '='.repeat(4 - remainder);
+  }
+  return normalized;
+}
+
 export function toB64(buf) {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   if (typeof Buffer !== 'undefined') {
@@ -595,14 +610,15 @@ export function toB64(buf) {
   for (let i = 0; i < bytes.byteLength; i += CHUNK) {
     binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
   }
-  return btoa(binary);
+  return normalizeBase64(btoa(binary));
 }
 
 export function fromB64(str) {
+  const normalized = normalizeBase64(str);
   if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(str, 'base64'));
+    return new Uint8Array(Buffer.from(normalized, 'base64'));
   }
-  const binary = atob(str);
+  const binary = atob(normalized);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);

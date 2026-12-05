@@ -24,8 +24,8 @@ FREEHOLE uses a hybrid architecture designed for speed, privacy, and reliability
    - Automatically unpins and clears cached files upon successful receiver confirmation.
 
 4. **🔒 End-to-End Encryption (E2EE)**:
-   - All files are encrypted client-side using **AES-GCM (256-bit)** with PBKDF2 key derivation.
-   - The human-readable mnemonic code (e.g., `82-gentle-bird`) serves as both the rendezvous key and the decryption key. Relays and network peers never see plaintext or filenames.
+   - All files are encrypted client-side using **AES-256-GCM** with **PBKDF2-HMAC-SHA-256** (100,000 iterations) key derivation.
+   - The human-readable sync code (e.g., `82-gentle-bird`, randomly generated as `number-adjective-noun` — not BIP39) serves as both the rendezvous key and the decryption key. Relays and network peers never see plaintext or filenames.
 
 5. **🏎️ Local Discovery (LAN)**:
    - Automatic local peer discovery on local networks using UDP Multicast.
@@ -38,7 +38,7 @@ FREEHOLE uses a hybrid architecture designed for speed, privacy, and reliability
 - ⚡ **Wire-Speed P2P**: Direct WebRTC DataChannel streaming without intermediaries.
 - ☁️ **Decentralized Relay**: Seamless fallback to IPFS via [scobru/delay](https://github.com/scobru/delay).
 - 📦 **Shared Universal Core**: Identical crypto, WebRTC, and signaling logic across CLI and Browser.
-- 🔗 **Mnemonic Codes**: Easy-to-share words (e.g., `42-brave-fire`).
+- 🔗 **Human-Readable Sync Codes**: Easy-to-share random `number-adjective-noun` codes (e.g., `42-brave-fire`, not BIP39).
 - 🔄 **Auto Cleanup**: Relay staging automatically requests unpinning after transfer completion.
 
 ---
@@ -103,9 +103,10 @@ fh send document.pdf --ipfs -u https://my-relay.example.com -t my_secret_token
 
 FreeHole features native integration with [Freenet](https://freenet.org), following the architectural patterns from [Orto](https://github.com/scobru/orto):
 
-1. **Chunk Contracts (`contracts/chunk.wasm`)**:
-   - Files are sliced into 256 KB chunks, each encrypted client-side using AES-GCM-256 with nonce position binding.
-   - Chunks are stored as immutable, content-addressed contracts (`params = blake3(chunk)`).
+1. **Chunk Contracts (`contracts/chunk.wasm`) & Erasure Coding (`freenet-blob`)**:
+   - Files are sliced into 256 KB shards with **Reed-Solomon Forward Error Correction (FEC)** via [scobru/freenet-blob](https://github.com/scobru/freenet-blob), allowing full recovery and self-healing repair even if some shards are unreachable.
+   - Each shard is encrypted client-side using **AES-256-GCM** with deterministic per-shard IVs (`baseIv` + chunk index).
+   - Chunks are content-addressed and stored as immutable contracts hashed with **BLAKE3** (`params = blake3(chunk)`).
    - No central server, no IPFS pinning service (`delay`), 100% serverless and peer-to-peer.
 
 2. **Rendezvous Channel (`contracts/wormhole_channel.wasm`)**:
@@ -144,12 +145,17 @@ The web interface will be available at `http://localhost:5173`.
 
 ```text
 wormhole/
+├── contracts/
+│   ├── channel/              # Rust/WASM rendezvous channel contract (BLAKE3)
+│   ├── chunk.wasm            # Immutable content-addressed chunk contract
+│   └── wormhole_channel.wasm # Compiled channel contract
 ├── src/
 │   ├── index.js              # CLI Application (binary: 'fh')
 │   └── core.js               # CLI proxy for shared transfer logic
 ├── web/
 │   ├── src/
 │   │   ├── shared/
+│   │   │   ├── freenet.js       # Freenet chunking, BLAKE3 addressing, AES-256-GCM & Reed-Solomon FEC
 │   │   │   └── wormhole-core.js # UNIVERSAL CORE (Crypto, WebRTC DataChannel, ZEN Signaling, IPFS)
 │   │   ├── main.js           # Frontend Logic & UI Controller
 │   │   └── core-proxy.js     # Browser alias resolution

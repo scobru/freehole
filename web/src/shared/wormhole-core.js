@@ -6,6 +6,7 @@ import {
   receiveViaFreenet,
   isFreenetAvailable,
   getChannel,
+  normalizeBase64,
 } from './freenet.js';
 
 const CHUNK_SIZE = 65536; // 64KB chunks
@@ -65,7 +66,7 @@ function arrayBufferToBase64(buffer) {
     for (let i = 0; i < bytes.byteLength; i += 1) {
       binary += String.fromCharCode(bytes[i]);
     }
-    return btoa(binary);
+    return normalizeBase64(btoa(binary));
   }
   // Node.js fallback
   return Buffer.from(bytes).toString('base64');
@@ -75,8 +76,8 @@ function base64ToUint8Array(base64) {
   if (typeof base64 !== 'string' || base64.trim() === '') {
     throw new Error('Missing or invalid encryption metadata.');
   }
-  const sanitized = base64.replace(/[\r\n\s]/g, '');
   try {
+    const sanitized = normalizeBase64(base64);
     if (typeof atob === 'function') {
       const binary = atob(sanitized);
       const len = binary.length;
