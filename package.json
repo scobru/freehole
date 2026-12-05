@@ -44,7 +44,7 @@
     "node-datachannel": "^0.33.4",
     "ora": "^8.0.1",
     "vercel": "^50.22.1",
-    "zen": "https://github.com/scobru/zen"
+    "zen": "git+https://github.com/scobru/zen.git"
   },
   "devDependencies": {
     "eslint": "^8.57.0",
