@@ -1651,9 +1651,9 @@ fraction.js@^5.3.4:
   resolved "https://registry.npmjs.org/fraction.js/-/fraction.js-5.3.4.tgz"
   integrity sha512-1X1NTtiJphryn/uLQz3whtY6jK3fTqoE3ohKs0tT+Ujr1W59oopxmoEh7Lu5p6vBaPbgoM0bzveAW4Qi5RyWDQ==
 
-"freenet-blob@github:scobru/freenet-blob":
+"freenet-blob@https://github.com/scobru/freenet-blob":
   version "1.0.0"
-  resolved "git+ssh://git@github.com/scobru/freenet-blob.git#27d08f1b6b92ff482d95fbb6e116a3b52f5c023c"
+  resolved "https://github.com/scobru/freenet-blob#27d08f1b6b92ff482d95fbb6e116a3b52f5c023c"
   dependencies:
     "@freenetorg/freenet-stdlib" "^0.4.0"
     "@noble/hashes" "^2.4.0"

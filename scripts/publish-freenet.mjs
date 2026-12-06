@@ -57,12 +57,17 @@ const fdevPath = findFdev();
 console.log(`🔍 Using Freenet Dev Tool: ${fdevPath}`);
 
 // 1. Build project
-console.log('\n📦 Step 1: Building Wormhole Web App for Freenet...');
-try {
-  execSync('npm run build', { cwd: rootDir, stdio: 'inherit' });
-} catch (e) {
-  console.error('❌ Build failed.');
-  process.exit(1);
+const skipBuild = process.argv.includes('--skip-build');
+if (skipBuild) {
+  console.log('\n📦 Step 1: Skipping build (--skip-build), using existing dist/...');
+} else {
+  console.log('\n📦 Step 1: Building Wormhole Web App for Freenet...');
+  try {
+    execSync('npm run build', { cwd: rootDir, stdio: 'inherit' });
+  } catch (e) {
+    console.error('❌ Build failed.');
+    process.exit(1);
+  }
 }
 
 // Verify dist directory and assets
