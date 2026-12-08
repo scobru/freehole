@@ -795,17 +795,20 @@
               <span class="text-zinc-500">$</span> <span class="text-zinc-100 font-semibold">fh send document.pdf</span>
             </div>
             <div class="text-zinc-400">
-              [+] File: <span class="text-zinc-200">document.pdf</span> (14.2 MB)<br />
-              [+] Deriving AES-256-GCM encryption keys...<br />
-              [+] Waiting for peer connection over decentralized relay...
-            </div>
-            <div class="my-2 p-2.5 bg-zinc-900 border border-zinc-800 rounded text-zinc-300 text-xs font-mono">
-              Mnemonic Sync Code: <span class="text-zinc-100 font-bold">82-gentle-bird</span>
+              🌌 FREEHOLE FILE TRANSFER<br />
+              📁 File: <span class="text-zinc-200">document.pdf</span> (14.2 MB)<br />
+              ⚡ Mode: Direct P2P (WebRTC)
             </div>
             <div class="text-zinc-400">
-              [&check;] Receiver connected via WebRTC<br />
-              [&check;] Streaming DataChannel: <span class="text-emerald-400">[====================] 100%</span><br />
-              [&check;] Transfer complete! Decrypted and verified by recipient.
+              🎯 Share this sync code:<br />
+              <span class="text-zinc-100 font-bold">82-gentle-bird</span> 📋 Code copied to clipboard!
+            </div>
+            <div class="text-zinc-400">
+              Receiver command:<br />
+              <span class="text-emerald-400">freehole receive 82-gentle-bird</span><br />
+              🔒 This sync code is also the end-to-end decryption key. Keep it secret.<br />
+              ⚠️ Do NOT close this terminal until the transfer is complete!<br />
+              ⏳ Waiting for recipient to connect and download...
             </div>
           </div>
         </div>
@@ -841,16 +844,23 @@
                 </tr>
                 <tr class="hover:bg-zinc-850/40">
                   <td class="py-3 text-zinc-200 font-semibold">fh send &lt;file&gt; --ipfs</td>
-                  <td class="font-sans text-zinc-400">Uploads encrypted chunks to IPFS relay for asynchronous transfer between nodes.</td>
+                  <td class="font-sans text-zinc-400">Uploads encrypted chunks to IPFS relay for asynchronous transfer between nodes. Alias: --relay.</td>
                   <td class="text-right font-sans">
                     <button type="button" class="copy-cmd-btn" data-copy-text="fh send my-file.zip --ipfs">Copy</button>
                   </td>
                 </tr>
                 <tr class="hover:bg-zinc-850/40">
                   <td class="py-3 text-zinc-200 font-semibold">fh list</td>
-                  <td class="font-sans text-zinc-400">Lists active transfers stored locally.</td>
+                  <td class="font-sans text-zinc-400">Stub (under development): prints &quot;Feature under development&quot; — no transfers are listed yet.</td>
                   <td class="text-right font-sans">
                     <button type="button" class="copy-cmd-btn" data-copy-text="fh list">Copy</button>
+                  </td>
+                </tr>
+                <tr class="hover:bg-zinc-850/40">
+                  <td class="py-3 text-zinc-200 font-semibold">fh send &lt;file&gt; --freenet</td>
+                  <td class="font-sans text-zinc-400">Same send/receive, stored on Freenet instead of direct P2P. Alias: --fn. Receiver: <span class="font-mono">fh receive &lt;code&gt; --freenet</span>.</td>
+                  <td class="text-right font-sans">
+                    <button type="button" class="copy-cmd-btn" data-copy-text="fh send document.pdf --freenet">Copy</button>
                   </td>
                 </tr>
               </tbody>
