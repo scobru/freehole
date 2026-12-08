@@ -57,6 +57,7 @@ const DEFAULT_AUTH_TOKEN = 'shogun2025';
 
 const RELAY_URL = process.env.VITE_RELAY_URL || DEFAULT_RELAY_URL;
 const AUTH_TOKEN = process.env.VITE_AUTH_TOKEN || DEFAULT_AUTH_TOKEN;
+const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
 const DEFAULT_PEERS = ['https://delay.scobrudot.dev/zen'];
 
@@ -247,6 +248,11 @@ class WormholeCLI {
 
     const stats = fs.statSync(filePath);
     const fileName = path.basename(filePath);
+
+    if (stats.size > MAX_FILE_SIZE) {
+      console.log(chalk.red('❌ File troppo grande:', fileName, `(${filesize(stats.size)})`, '. Il limite massimo è 100MB.'));
+      return;
+    }
 
     this.spinner.start('🚀 Preparing and encrypting file...');
 
