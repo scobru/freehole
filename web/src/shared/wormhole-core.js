@@ -27,11 +27,6 @@ const RTC_CONFIG = {
   ],
 };
 
-function serializeCandidate(candidate) {
-  if (!candidate) return null;
-  return JSON.stringify(candidate.toJSON ? candidate.toJSON() : candidate);
-}
-
 const textEncoder = new TextEncoder();
 
 export const WormholeStatus = Object.freeze({
@@ -40,8 +35,6 @@ export const WormholeStatus = Object.freeze({
   UPLOADING: 'uploading',
   PINNING: 'pinning',
   SENT: 'sent',
-  UNPINNING: 'unpinning',
-  UNPINNED: 'unpinned',
   COMPLETED: 'completed',
   CONNECTING: 'connecting',
   FOUND: 'found',
@@ -49,7 +42,6 @@ export const WormholeStatus = Object.freeze({
   DECRYPTING: 'decrypting',
   DOWNLOADED: 'downloaded',
   ERROR: 'error',
-  NOTICE: 'notice',
   WAITING_PEER: 'waiting-peer',
   STREAMING_P2P: 'streaming-p2p',
   FREENET_UPLOADING_CHUNKS: 'freenet-uploading-chunks',
@@ -176,13 +168,6 @@ function buildEncryptionMetadata(source) {
   return metadata;
 }
 
-function hasEncryptionMetadata(data) {
-  if (!data || !data.encrypted) {
-    return true;
-  }
-  return Boolean(buildEncryptionMetadata(data));
-}
-
 async function deriveKeyFromCode(code, saltBytes, iterations = ENCRYPTION_CONFIG.iterations) {
   const salt = saltBytes instanceof Uint8Array ? saltBytes : new Uint8Array(saltBytes);
   const keyMaterial = await crypto.subtle.importKey(
@@ -307,41 +292,110 @@ async function decryptArrayBufferWithCode(encryptedBuffer, code, metadata) {
   }
 }
 
+const CODE_ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz'; // no i, l, o, u
+
 /**
- * Generates a human-readable, mnemonic code.
- * @returns {string} The generated code, e.g., "7-brave-fire".
+ * Generates a sync code. It is the only secret of a transfer and, on Freenet, anyone can
+ * test guesses offline, so it carries 80 random bits.
+ * @returns {string} The generated code, e.g., "k7mq-2xwd-9fhr-t4pn".
  */
 function generateCode() {
-  const adjectives = [
-    'quick',
-    'lazy',
-    'happy',
-    'bright',
-    'calm',
-    'wild',
-    'gentle',
-    'brave',
-    'clever',
-    'kind',
-  ];
-  const nouns = [
-    'cat',
-    'dog',
-    'bird',
-    'fish',
-    'tree',
-    'star',
-    'moon',
-    'rock',
-    'wave',
-    'fire',
-  ];
-  const numbers = Math.floor(Math.random() * 100);
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const chars = Array.from(bytes, (byte) => CODE_ALPHABET[byte % 32]).join('');
+  return chars.match(/.{4}/g).join('-');
+}
 
-  const adj = adjectives[Math.floor(Math.random() * adjectives.length)];
-  const noun = nouns[Math.floor(Math.random() * nouns.length)];
+// ---------------------------------------------------------------- Rendezvous on the relay
+const DEFAULT_RELAY_URL = 'https://delay.scobrudot.dev';
 
-  return `${numbers}-${adj}-${noun}`;
+function resolveRelayUrl(relayUrl) {
+  return (relayUrl && relayUrl !== 'undefined' ? relayUrl : DEFAULT_RELAY_URL).replace(/\/+$/, '');
+}
+
+// The relay only gets this hash of the code and payloads encrypted with the code.
+async function rendezvousUrl(relayUrl, code) {
+  const hash = await crypto.subtle.digest('SHA-256', textEncoder.encode(`freehole-rendezvous:${code}`));
+  const id = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${relayUrl}/api/v1/wormhole/${id}`;
+}
+
+async function sealMessage(code, message) {
+  const salt = crypto.getRandomValues(new Uint8Array(ENCRYPTION_CONFIG.saltLength));
+  const iv = crypto.getRandomValues(new Uint8Array(ENCRYPTION_CONFIG.ivLength));
+  const key = await deriveKeyFromCode(code, salt);
+  const data = await crypto.subtle.encrypt(
+    { name: ENCRYPTION_CONFIG.algorithm, iv },
+    key,
+    textEncoder.encode(JSON.stringify(message))
+  );
+  return JSON.stringify({
+    salt: arrayBufferToBase64(salt),
+    iv: arrayBufferToBase64(iv),
+    data: arrayBufferToBase64(data),
+  });
+}
+
+async function openMessage(code, sealed) {
+  const { salt, iv, data } = JSON.parse(sealed);
+  const plain = await decryptArrayBufferWithCode(base64ToUint8Array(data), code, { salt, iv });
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+async function sendMessage(url, code, message, { cid, token } = {}) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ data: await sealMessage(code, message), cid }),
+  });
+  if (!response.ok) {
+    const { error } = await response.json().catch(() => ({}));
+    throw new Error(`Relay refused the transfer: ${error || `status ${response.status}`}`);
+  }
+}
+
+async function fetchMessage(url, code) {
+  const response = await fetch(url);
+  if (response.status === 404) {
+    throw new Error(`No transfer found for sync code "${code}". It may be mistyped or expired.`);
+  }
+  if (!response.ok) {
+    throw new Error(`Relay error (status ${response.status})`);
+  }
+  return openMessage(code, (await response.json()).data);
+}
+
+// The relay holds each request until the reply arrives, for up to 25 seconds.
+async function waitForReply(url, code, signal) {
+  for (;;) {
+    const response = await fetch(`${url}/reply`, { signal }).catch(() => null);
+    if (signal?.aborted) return null;
+    if (response?.status === 404) {
+      throw new Error('Transfer expired before the recipient connected.');
+    }
+    const body = response?.ok ? await response.json().catch(() => null) : null;
+    if (body?.reply) return openMessage(code, body.reply);
+    if (!body) await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+}
+
+// Candidates travel inside the offer and the answer, so gathering must finish first.
+function waitForIceGathering(pc) {
+  return new Promise((resolve) => {
+    if (pc.iceGatheringState === 'complete') {
+      resolve();
+      return;
+    }
+    const timeout = setTimeout(resolve, 5000);
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === 'complete') {
+        clearTimeout(timeout);
+        resolve();
+      }
+    };
+  });
 }
 
 /**
@@ -421,7 +475,7 @@ async function readStreamToBuffer(stream, totalSize, onProgress) {
 
 export class WormholeCore {
   constructor(options = {}) {
-    this.gun = options.gun || null;
+    this.ipfsWait = null;
     this.onStatusChange = options.onStatusChange || (() => {});
     this.onProgress = options.onProgress || (() => {});
   }
@@ -442,10 +496,7 @@ export class WormholeCore {
       return code;
     }
 
-    if (!this.gun) {
-      throw new Error('A gun instance must be provided via the "gun" option when not using Freenet mode.');
-    }
-
+    const relay = resolveRelayUrl(relayUrl);
     const code = generateCode();
 
     let encryptedFile;
@@ -483,7 +534,7 @@ export class WormholeCore {
       throw error;
     }
 
-    const serializedEncryption = JSON.stringify(encryptionMetadata);
+    const url = await rendezvousUrl(relay, code);
 
     if (mode === 'p2p') {
       const PeerConnectionClass = globalThis.RTCPeerConnection;
@@ -499,50 +550,10 @@ export class WormholeCore {
       const dataChannel = pc.createDataChannel('wormhole-p2p', { ordered: true });
       dataChannel.binaryType = 'arraybuffer';
 
-      const pendingCandidates = [];
-      const addCandidateSafely = (cand) => {
-        if (pc.remoteDescription && pc.remoteDescription.type) {
-          pc.addIceCandidate(new (globalThis.RTCIceCandidate || RTCIceCandidate)(cand)).catch(() => {});
-        } else {
-          pendingCandidates.push(cand);
-        }
-      };
-
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          const serialized = serializeCandidate(event.candidate);
-          if (serialized) {
-            this.gun.get(`${code}-ice-sender`).set(serialized);
-          }
-        }
-      };
-
-      this.gun.get(`${code}-ice-receiver`).map().on((candidateStr) => {
-        if (candidateStr) {
-          try {
-            const cand = JSON.parse(candidateStr);
-            addCandidateSafely(cand);
-          } catch (e) {}
-        }
-      });
-
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      // Wait a moment for initial ICE gathering so host/srflx candidates are in the offer SDP
-      await new Promise((r) => {
-        if (pc.iceGatheringState === 'complete') {
-          r();
-        } else {
-          const timeout = setTimeout(r, 400);
-          pc.onicegatheringstatechange = () => {
-            if (pc.iceGatheringState === 'complete') {
-              clearTimeout(timeout);
-              r();
-            }
-          };
-        }
-      });
+      await waitForIceGathering(pc);
 
       const transferData = {
         filename,
@@ -551,17 +562,13 @@ export class WormholeCore {
         mode: 'p2p',
         totalChunks,
         chunkSize: CHUNK_SIZE,
-        createdAt: Date.now(),
         encrypted: true,
         encryptedSize: encryptedFile.size,
-        encryptionSerialized: serializedEncryption,
-        offer: JSON.stringify(pc.localDescription),
+        encryption: encryptionMetadata,
+        offer: { type: pc.localDescription.type, sdp: pc.localDescription.sdp },
       };
 
-      this.gun.get('shogun/wormhole').get('transfers').get(code).put({
-        createdAt: transferData.createdAt,
-      });
-      this.gun.get(code).put(transferData);
+      await sendMessage(url, code, transferData);
 
       this.onStatusChange({
         code,
@@ -569,22 +576,16 @@ export class WormholeCore {
         message: 'Encrypted file ready! Waiting for recipient to enter sync code...',
       });
 
-      let answerApplied = false;
-      this.gun.get(`${code}-answer`).on(async (answerData) => {
-        if (answerData && answerData.answer && !answerApplied) {
-          answerApplied = true;
-          try {
-            const answer = JSON.parse(answerData.answer);
-            await pc.setRemoteDescription(new (globalThis.RTCSessionDescription || RTCSessionDescription)(answer));
-            for (const cand of pendingCandidates) {
-              pc.addIceCandidate(new (globalThis.RTCIceCandidate || RTCIceCandidate)(cand)).catch(() => {});
-            }
-            pendingCandidates.length = 0;
-          } catch (e) {
-            console.error('Error applying SDP Answer:', e);
-          }
-        }
-      });
+      waitForReply(url, code)
+        .then((answer) =>
+          pc.setRemoteDescription(
+            new (globalThis.RTCSessionDescription || RTCSessionDescription)(answer)
+          )
+        )
+        .catch((error) => {
+          console.error('Error connecting to recipient:', error);
+          this.onStatusChange({ code, status: WormholeStatus.ERROR, message: error.message });
+        });
 
       let transferStarted = false;
       const startStreaming = async () => {
@@ -675,32 +676,10 @@ export class WormholeCore {
         }
       };
 
-      const completionHandler = async (data) => {
-        if (data && data.status === 'completed') {
-          this.gun.get(`${code}-received`).off(completionHandler);
-          this.onStatusChange({
-            code,
-            status: WormholeStatus.COMPLETED,
-            message: 'WebRTC P2P transfer completed by recipient!',
-          });
-          setTimeout(() => {
-            try {
-              dataChannel.close();
-              pc.close();
-            } catch (e) {}
-          }, 1000);
-        }
-      };
-      this.gun.get(`${code}-received`).on(completionHandler);
-
       return code;
     }
 
     // Default: IPFS Relay mode
-    const targetRelay =
-      relayUrl && relayUrl !== 'undefined'
-        ? relayUrl
-        : 'https://delay.scobrudot.dev';
     const targetToken =
       authToken && authToken !== 'undefined'
         ? authToken
@@ -713,7 +692,7 @@ export class WormholeCore {
     });
 
     try {
-      const healthCheck = await fetch(`${targetRelay}/health`);
+      const healthCheck = await fetch(`${relay}/health`);
       if (!healthCheck.ok) {
         throw new Error('IPFS relay unreachable');
       }
@@ -735,13 +714,10 @@ export class WormholeCore {
       });
 
       const formData = new FormData();
-      const uploadFilename =
-        encryptedFile?.name ||
-        encryptionMetadata.encryptedFilename ||
-        `${filename || encryptionMetadata.originalName}.enc`;
-      formData.append('file', encryptedFile, uploadFilename);
+      // The relay stores this name in clear, so the real one stays out of it
+      formData.append('file', encryptedFile, 'transfer.enc');
 
-      const response = await fetch(`${targetRelay}/api/v1/ipfs/upload`, {
+      const response = await fetch(`${relay}/api/v1/ipfs/upload`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${targetToken}`,
@@ -784,25 +760,18 @@ export class WormholeCore {
         message: 'File pinned to IPFS. Awaiting pin confirmation...',
       });
 
-      // Save metadata to Gun
       const transferData = {
         filename: filename,
         size: size,
         type: type,
         mode: 'ipfs',
         ipfsHash: ipfsHash,
-        relayUrl: targetRelay,
-        createdAt: Date.now(),
         encrypted: true,
         encryptedSize: encryptedFile.size,
-        encryptionSerialized: serializedEncryption,
+        encryption: encryptionMetadata,
       };
 
-      this.gun.get('shogun/wormhole').get('transfers').get(code).put({
-        createdAt: transferData.createdAt,
-      });
-
-      this.gun.get(code).put(transferData);
+      await sendMessage(url, code, transferData, { cid: ipfsHash, token: targetToken });
 
       this.onStatusChange({
         code,
@@ -810,59 +779,22 @@ export class WormholeCore {
         message: 'File ready on relay. Share sync code to begin download.',
       });
 
-      // Monitor for completion to unpin
-      const completionHandler = async (data) => {
-        if (data && data.status === 'completed') {
-          this.gun.get(`${code}-received`).off(completionHandler);
-
+      // The relay unpins the file on its own, this only tells the sender. One wait at a time:
+      // browsers allow few open requests per host.
+      this.ipfsWait?.abort();
+      this.ipfsWait = new AbortController();
+      waitForReply(url, code, this.ipfsWait.signal)
+        .then((reply) => {
+          if (!reply) return;
           this.onStatusChange({
             code,
             status: WormholeStatus.COMPLETED,
             message: 'Transfer completed by recipient!',
           });
-
-          try {
-            this.onStatusChange({
-              code,
-              status: WormholeStatus.UNPINNING,
-              message: 'Unpinning file from IPFS relay for cleanup...',
-            });
-
-            const unpinResponse = await fetch(`${targetRelay}/api/v1/ipfs/pin/rm`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${targetToken}`,
-              },
-              body: JSON.stringify({ cid: ipfsHash }),
-            });
-
-            if (unpinResponse.ok) {
-              const unpinResult = await unpinResponse.json();
-              if (unpinResult.success) {
-                this.onStatusChange({
-                  code,
-                  status: WormholeStatus.UNPINNED,
-                  message: 'File unpinned from IPFS successfully.',
-                });
-              } else {
-                throw new Error(unpinResult.error || 'Unpin failed on relay.');
-              }
-            } else {
-              throw new Error(`Relay responded with error ${unpinResponse.status}`);
-            }
-          } catch (e) {
-            console.error('Unpin failed:', e);
-            this.onStatusChange({
-              code,
-              status: WormholeStatus.NOTICE,
-              message:
-                'Cleanup failed; file will be removed by IPFS garbage collection.',
-            });
-          }
-        }
-      };
-      this.gun.get(`${code}-received`).on(completionHandler);
+        })
+        .catch((error) => {
+          this.onStatusChange({ code, status: WormholeStatus.ERROR, message: error.message });
+        });
 
       return code;
     } catch (error) {
@@ -876,7 +808,8 @@ export class WormholeCore {
     }
   }
 
-  async receive(code, relayUrl, mode = 'auto') {
+  async receive(syncCode, relayUrl, mode = 'auto') {
+    const code = syncCode.trim().toLowerCase();
     if (mode === 'freenet') {
       try {
         const fileData = await receiveViaFreenet(code, {
@@ -919,10 +852,6 @@ export class WormholeCore {
       }
     }
 
-    if (!this.gun) {
-      return this.receive(code, relayUrl, 'freenet');
-    }
-
     if (mode === 'auto') {
       try {
         const fnAvailable = await isFreenetAvailable(800);
@@ -941,51 +870,10 @@ export class WormholeCore {
       message: `Locating transfer: ${code}`,
     });
 
-    const onceWithTimeout = (gunNode, timeout = 35000) => {
-      return new Promise((resolve, reject) => {
-        let dataReceived = false;
-        let pollInterval = null;
+    const relay = resolveRelayUrl(relayUrl);
+    const url = await rendezvousUrl(relay, code);
 
-        const timer = setTimeout(() => {
-          if (!dataReceived) {
-            if (pollInterval) clearInterval(pollInterval);
-            gunNode.off();
-            reject(
-              new Error(
-                `Timeout: No transfer data found for sync code "${code}" after ${timeout / 1000}s. Please check code and try again.`
-              )
-            );
-          }
-        }, timeout);
-
-        const listener = (data, key) => {
-          if (data && (data.mode === 'p2p' || data.ipfsHash) && !dataReceived) {
-            if (!hasEncryptionMetadata(data)) {
-              return;
-            }
-            dataReceived = true;
-            clearTimeout(timer);
-            if (pollInterval) clearInterval(pollInterval);
-            gunNode.off(listener);
-            resolve(data);
-          }
-        };
-
-        gunNode.on(listener);
-
-        // Periodically trigger query in case WebSocket connected after listener registration
-        pollInterval = setInterval(() => {
-          if (dataReceived) {
-            if (pollInterval) clearInterval(pollInterval);
-            return;
-          }
-          gunNode.once(listener);
-          this.gun.get(code).once(listener);
-        }, 1000);
-      });
-    };
-
-    onceWithTimeout(this.gun.get(code))
+    fetchMessage(url, code)
       .then(async (metadata) => {
         if (!metadata || (!metadata.ipfsHash && metadata.mode !== 'p2p')) {
           this.onStatusChange({
@@ -1031,33 +919,6 @@ export class WormholeCore {
           });
 
           const pc = new PeerConnectionClass(RTC_CONFIG);
-          const pendingCandidates = [];
-          const addCandidateSafely = (cand) => {
-            if (pc.remoteDescription && pc.remoteDescription.type) {
-              pc.addIceCandidate(new (globalThis.RTCIceCandidate || RTCIceCandidate)(cand)).catch(() => {});
-            } else {
-              pendingCandidates.push(cand);
-            }
-          };
-
-          pc.onicecandidate = (event) => {
-            if (event.candidate) {
-              const serialized = serializeCandidate(event.candidate);
-              if (serialized) {
-                this.gun.get(`${code}-ice-receiver`).set(serialized);
-              }
-            }
-          };
-
-          this.gun.get(`${code}-ice-sender`).map().on((candidateStr) => {
-            if (candidateStr) {
-              try {
-                const cand = JSON.parse(candidateStr);
-                addCandidateSafely(cand);
-              } catch (e) {}
-            }
-          });
-
           let fileHeader = null;
           const receivedChunks = [];
           let totalReceivedBytes = 0;
@@ -1108,11 +969,6 @@ export class WormholeCore {
                   activeDc.send(JSON.stringify({ type: 'wormhole-ack' }));
                 } catch (e) {}
               }
-
-              this.gun.get(`${code}-received`).put({
-                status: 'completed',
-                timestamp: Date.now(),
-              });
 
               setTimeout(() => {
                 try {
@@ -1178,34 +1034,15 @@ export class WormholeCore {
             };
           };
 
-          const offer = JSON.parse(metadata.offer);
-          await pc.setRemoteDescription(new (globalThis.RTCSessionDescription || RTCSessionDescription)(offer));
+          await pc.setRemoteDescription(
+            new (globalThis.RTCSessionDescription || RTCSessionDescription)(metadata.offer)
+          );
+          await pc.setLocalDescription(await pc.createAnswer());
+          await waitForIceGathering(pc);
 
-          for (const cand of pendingCandidates) {
-            pc.addIceCandidate(new (globalThis.RTCIceCandidate || RTCIceCandidate)(cand)).catch(() => {});
-          }
-          pendingCandidates.length = 0;
-
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-
-          await new Promise((r) => {
-            if (pc.iceGatheringState === 'complete') {
-              r();
-            } else {
-              const timeout = setTimeout(r, 300);
-              pc.onicegatheringstatechange = () => {
-                if (pc.iceGatheringState === 'complete') {
-                  clearTimeout(timeout);
-                  r();
-                }
-              };
-            }
-          });
-
-          this.gun.get(`${code}-answer`).put({
-            answer: JSON.stringify(pc.localDescription),
-            timestamp: Date.now(),
+          await sendMessage(`${url}/reply`, code, {
+            type: pc.localDescription.type,
+            sdp: pc.localDescription.sdp,
           });
 
           return;
@@ -1219,13 +1056,7 @@ export class WormholeCore {
         });
 
         try {
-          const effectiveRelayUrl =
-            metadata.relayUrl && metadata.relayUrl !== 'undefined'
-              ? metadata.relayUrl
-              : relayUrl && relayUrl !== 'undefined'
-                ? relayUrl
-                : 'https://delay.scobrudot.dev';
-          const response = await fetch(`${effectiveRelayUrl}/api/v1/ipfs/cat/${metadata.ipfsHash}`);
+          const response = await fetch(`${relay}/api/v1/ipfs/cat/${metadata.ipfsHash}`);
           if (!response.ok) {
             throw new Error(
               `Unable to download from IPFS gateway (status: ${response.status})`
@@ -1279,10 +1110,8 @@ export class WormholeCore {
             },
           });
 
-          this.gun.get(`${code}-received`).put({
-            status: 'completed',
-            timestamp: Date.now(),
-          });
+          // The file is saved: a failed receipt only delays the cleanup on the relay.
+          await sendMessage(`${url}/reply`, code, { status: 'completed' }).catch(() => {});
         } catch (error) {
           console.error('IPFS download error:', error);
           this.onStatusChange({

@@ -18,14 +18,6 @@ import ora from 'ora';
 import clipboardy from 'clipboardy';
 import { filesize } from 'filesize';
 import dgram from 'dgram';
-import ZEN from 'zen';
-
-// Suppress internal Gun / ZEN verbose logs
-if (ZEN && typeof ZEN === 'function') {
-  const noop = () => {};
-  noop.once = () => {};
-  ZEN.log = noop;
-}
 
 import { webcrypto } from 'crypto';
 if (!globalThis.window) {
@@ -59,62 +51,8 @@ const RELAY_URL = process.env.VITE_RELAY_URL || DEFAULT_RELAY_URL;
 const AUTH_TOKEN = process.env.VITE_AUTH_TOKEN || DEFAULT_AUTH_TOKEN;
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
-const DEFAULT_PEERS = ['https://delay.scobrudot.dev/zen'];
-
-// Intercept noisy console output from dependencies
-function setupCleanTerminalLogs() {
-  const origLog = console.log;
-  const origWarn = console.warn;
-  const origError = console.error;
-
-  const noiseKeywords = [
-    'localStorage',
-    'AXE relay',
-    'DHT k-buckets',
-    'Multicast udp',
-    'injected env',
-    'Dati ricevuti da Gun',
-    'Attendo dati da Gun',
-    'Inizio receive per codice',
-    'Dati salvati su Gun',
-    'Metadati cifratura',
-    'TIMEOUT: Nessun dato',
-  ];
-
-  function isNoise(args) {
-    if (!args || args.length === 0) return false;
-    const str = args.map((a) => (typeof a === 'string' ? a : (a && a.message) || String(a))).join(' ');
-    return noiseKeywords.some((kw) => str.includes(kw));
-  }
-
-  console.log = (...args) => {
-    if (!isNoise(args)) origLog(...args);
-  };
-  console.warn = (...args) => {
-    if (!isNoise(args)) origWarn(...args);
-  };
-  console.error = (...args) => {
-    if (!isNoise(args)) origError(...args);
-  };
-}
-
-setupCleanTerminalLogs();
-
-async function buildPeerList(relayUrl) {
-  const peerSet = new Set();
-
-  if (typeof relayUrl === 'string' && relayUrl.trim().length > 0) {
-    const sanitized = relayUrl.replace(/\/$/, '');
-    peerSet.add(`${sanitized}/zen`);
-  }
-
-  DEFAULT_PEERS.forEach((p) => peerSet.add(p));
-
-  return Array.from(peerSet);
-}
-
 class WormholeCLI {
-  constructor({ gun, relayUrl, authToken }) {
+  constructor({ relayUrl = RELAY_URL, authToken = AUTH_TOKEN } = {}) {
     this.multicastAddress = '233.255.255.255';
     this.multicastPort = 8765;
     this.spinner = ora();
@@ -123,28 +61,9 @@ class WormholeCLI {
     this.authToken = authToken;
 
     this.wormhole = new WormholeCore({
-      gun,
       onStatusChange: this.handleStatusChange.bind(this),
       onProgress: this.handleProgress.bind(this),
     });
-  }
-
-  static async create(options = {}) {
-    const relayUrl = options.relayUrl || RELAY_URL;
-    const authToken = options.authToken || AUTH_TOKEN;
-
-    let gun = null;
-    try {
-      const peers = await buildPeerList(relayUrl);
-      gun = new ZEN({
-        peers,
-        localStorage: false,
-      });
-    } catch (_) {
-      // ZEN is optional when using pure Freenet mode
-    }
-
-    return new WormholeCLI({ gun, relayUrl, authToken });
   }
 
   handleStatusChange({ code, status, message, metadata, fileData, warning, fecReport }) {
@@ -213,11 +132,6 @@ class WormholeCLI {
 
       case WormholeStatus.DOWNLOADED:
         this.saveFile(fileData, this.spinner);
-        break;
-
-      case WormholeStatus.UNPINNING:
-      case WormholeStatus.UNPINNED:
-      case WormholeStatus.NOTICE:
         break;
 
       default:
@@ -300,7 +214,9 @@ class WormholeCLI {
       }
 
       console.log('\n' + chalk.gray('Receiver command:'));
-      console.log(chalk.cyan(`freehole receive ${code}${mode === 'freenet' ? ' --freenet' : ''}`));
+      const receiverFlags =
+        mode === 'freenet' ? ' --freenet' : relayUrl !== DEFAULT_RELAY_URL ? ` -u ${relayUrl}` : '';
+      console.log(chalk.cyan(`freehole receive ${code}${receiverFlags}`));
 
       console.log(
         chalk.yellow(
@@ -390,7 +306,7 @@ class WormholeCLI {
       this.listenForMulticastTransfer(code);
     }
 
-    // 2. Begin receiving via Freenet or Zen/IPFS
+    // 2. Begin receiving via Freenet or the relay
     this.wormhole.receive(code, relayUrl, mode);
 
     // Keep CLI process alive
@@ -478,7 +394,8 @@ class WormholeCLI {
       }
 
       console.log(chalk.gray('👋 Goodbye!\n'));
-      setTimeout(() => process.exit(0), 500);
+      // Leave time for the receipt to reach the sender
+      setTimeout(() => process.exit(0), 2000);
     } catch (error) {
       spinner.fail('❌ Error saving file');
       console.error(chalk.red(error.message));
@@ -551,7 +468,7 @@ async function main() {
     console.log('  --freenet, --fn              Send or receive via decentralized Freenet network');
     console.log('  --p2p                        Send via direct WebRTC P2P (default)');
     console.log('  --ipfs, --relay              Send via IPFS relay instead of direct P2P');
-    console.log('  -u, --url <url>              Specify IPFS relay URL (default: from .env or https://delay.scobrudot.dev)');
+    console.log('  -u, --url <url>              Relay URL, same for sender and receiver (default: from .env or https://delay.scobrudot.dev)');
     console.log('  -t, --token <token>          Specify IPFS relay Bearer token (default: from .env or shogun2025)');
     return;
   }
@@ -560,11 +477,7 @@ async function main() {
   const commandArgs = args.slice(1);
   const flags = parseFlags(commandArgs);
 
-  const cli = await WormholeCLI.create({
-    relayUrl: flags.url,
-    authToken: flags.token,
-    mode: flags.mode,
-  });
+  const cli = new WormholeCLI({ relayUrl: flags.url, authToken: flags.token });
 
   switch (command) {
     case 'send': {

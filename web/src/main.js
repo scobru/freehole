@@ -57,7 +57,6 @@ async function writeClipboardText(text) {
 
 let elements = null;
 let wormhole = null;
-let initPromise = null;
 
 const state = {
   selectedFile: null,
@@ -89,46 +88,12 @@ const tc = {
   getLibrary: () => request('getLibrary', { limit: 50 }),
 };
 
-async function getWormhole() {
-  if (wormhole) {
-    return wormhole;
-  }
-  if (initPromise) {
-    return initPromise;
-  }
-
-  initPromise = (async () => {
-    let gunInstance = null;
-    const isFreenet = isFreenetEnvironment();
-
-    // In Freenet mode, Gun / Zen is not used: Freenet contracts and gateway are used exclusively
-    if (!isFreenet) {
-      try {
-        const zenMod = await import('zen');
-        const zenInstance = zenMod.default || zenMod.ZEN || zenMod;
-        if (zenInstance && typeof zenInstance === 'function') {
-          const defaultPeers = ['https://delay.scobrudot.dev/zen'];
-          const peerSet = new Set(defaultPeers);
-          gunInstance = new zenInstance({
-            peers: Array.from(peerSet),
-            localStorage: false,
-          });
-        }
-      } catch (e) {
-        console.warn('[Wormhole] Zen init notice:', e);
-      }
-    }
-
-    wormhole = new WormholeCore({
-      gun: gunInstance,
-      onStatusChange: handleStatusChange,
-      onProgress: handleProgress,
-    });
-
-    return wormhole;
-  })();
-
-  return initPromise;
+function getWormhole() {
+  wormhole ??= new WormholeCore({
+    onStatusChange: handleStatusChange,
+    onProgress: handleProgress,
+  });
+  return wormhole;
 }
 
 function setButtonLoading(button, isLoading, loadingText) {
@@ -405,28 +370,13 @@ async function sendFile() {
   state.transferInProgress = true;
   setButtonLoading(elements.sendButton, true, 'Preparing...');
 
-  let instance = null;
-  try {
-    showStatus('send', 'info', 'Initializing network...');
-    instance = await getWormhole();
-    if (!instance) {
-      throw new Error('Failed to initialize network instance.');
-    }
-  } catch (initErr) {
-    console.error('Initialization error:', initErr);
-    showStatus('send', 'error', 'Network initialization error.');
-    state.transferInProgress = false;
-    setButtonLoading(elements.sendButton, false);
-    return;
-  }
-
   const isFreenet = isFreenetEnvironment();
   const selectedMode = isFreenet
     ? 'freenet'
     : (document.querySelector('input[name="transfer-mode"]:checked')?.value || 'p2p');
 
   try {
-    const transferCode = await instance.send({
+    const transferCode = await getWormhole().send({
       file: state.selectedFile,
       filename: state.selectedFile.name,
       size: state.selectedFile.size,
@@ -496,23 +446,8 @@ async function connectToSender() {
   state.currentCode = code;
   setButtonLoading(elements.receiveButton, true, 'Connecting...');
 
-  let instance = null;
-  try {
-    showStatus('receive', 'info', 'Initializing network...');
-    instance = await getWormhole();
-    if (!instance) {
-      throw new Error('Failed to initialize network instance.');
-    }
-  } catch (initErr) {
-    console.error('Initialization error:', initErr);
-    showStatus('receive', 'error', 'Network initialization error.');
-    state.transferInProgress = false;
-    setButtonLoading(elements.receiveButton, false);
-    return;
-  }
-
   const isFreenet = isFreenetEnvironment();
-  Promise.resolve(instance.receive(code, RELAY_URL, isFreenet ? 'freenet' : 'auto')).catch(
+  Promise.resolve(getWormhole().receive(code, RELAY_URL, isFreenet ? 'freenet' : 'auto')).catch(
     () => {}
   );
 }
@@ -594,15 +529,6 @@ function handleStatusChange({ status, message, metadata, fileData, warning, fecR
       }
       break;
     }
-    case WormholeStatus.UNPINNING:
-      showStatus('send', 'info', message);
-      break;
-    case WormholeStatus.UNPINNED:
-      showStatus('send', 'success', message);
-      break;
-    case WormholeStatus.NOTICE:
-      showStatus(state.activeTab, 'info', message);
-      break;
     case WormholeStatus.ERROR:
       showStatus(state.activeTab, 'error', message);
       state.transferInProgress = false;
@@ -1052,8 +978,6 @@ function setup() {
   setupCopyButtons();
   applyEnvironmentMode();
   resetUI();
-
-  getWormhole().catch((e) => console.warn('Wormhole pre-init notice:', e));
 }
 
 if (document.readyState === 'loading') {

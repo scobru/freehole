@@ -1,7 +1,7 @@
 {
   "name": "freehole",
   "version": "1.1.0",
-  "description": "P2P and Freenet sovereign file transfer tool using ZEN.",
+  "description": "P2P and Freenet sovereign file transfer tool.",
   "type": "module",
   "main": "src/index.js",
   "repository": {
@@ -17,7 +17,7 @@
     "build": "yarn --cwd web install --frozen-lockfile --production=false && yarn --cwd web build && node -e \"const fs=require('fs'); fs.rmSync('dist', {recursive:true, force:true}); fs.cpSync('web/dist', 'dist', {recursive:true});\"",
     "dev": "cd web && yarn dev",
     "start": "npx serve dist",
-    "test": "node test-freenet.js",
+    "test": "node test-freenet.js && node test-rendezvous.js",
     "test:freenet": "node test-freenet-live.js",
     "freenet:build": "npm run build",
     "freenet:publish": "node scripts/publish-freenet.mjs",
@@ -25,7 +25,6 @@
     "format": "prettier --write ."
   },
   "keywords": [
-    "zen",
     "p2p",
     "file-transfer",
     "cli",
@@ -43,8 +42,7 @@
     "freenet-blob": "git+https://github.com/scobru/freenet-blob.git",
     "node-datachannel": "^0.33.4",
     "ora": "^8.0.1",
-    "vercel": "^50.22.1",
-    "zen": "git+https://github.com/scobru/zen.git"
+    "vercel": "^50.22.1"
   },
   "devDependencies": {
     "eslint": "^8.57.0",
