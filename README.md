@@ -1,6 +1,6 @@
 # 🌀 FREEHOLE
 
-A high-performance, decentralized sovereign file transfer tool for **Freenet** and **WebRTC/IPFS** using **ZEN**. FREEHOLE provides zero-knowledge, end-to-end encrypted, asynchronous file sharing on Freenet and real-time P2P through both a fast CLI interface (`fh`) and a modern web dashboard.
+A high-performance, decentralized sovereign file transfer tool for **Freenet** and **WebRTC/IPFS**. FREEHOLE provides zero-knowledge, end-to-end encrypted, asynchronous file sharing on Freenet and real-time P2P through both a fast CLI interface (`fh`) and a modern web dashboard.
 
 ---
 
@@ -13,10 +13,10 @@ FREEHOLE uses a hybrid architecture designed for speed, privacy, and reliability
    - **Zero Base64 & Zero Graph Flooding**: File chunks travel over UDP/SCTP wire speed, completely bypassing database storage.
    - Built-in flow control and backpressure management (`bufferedAmount`) to maintain low memory overhead even with large files.
 
-2. **📡 Serverless Signaling via ZEN Protocol**:
-   - The **ZEN** distributed graph database (Gun) acts as a decentralized rendezvous and signaling bus.
-   - Used exclusively for lightweight coordination (~2-3 KB): exchanging mnemonic codes, cryptographic metadata, SDP Offers/Answers, and trickle ICE candidates.
-   - **No proprietary WebSocket/Socket.io signaling server required.**
+2. **📡 Rendezvous on the Relay ([scobru/delay](https://github.com/scobru/delay))**:
+   - P2P and IPFS transfers use a small mailbox on the relay (~2-10 KB per transfer) for the SDP offer/answer or the IPFS CID. Freenet mode does not use it.
+   - The relay stores messages under a hash of the sync code and encrypted with it, and drops them after 24 hours.
+   - Sender and receiver must use the same relay (`--url`).
 
 3. **☁️ IPFS Relay ([scobru/delay](https://github.com/scobru/delay))** *(`--ipfs` Mode)*:
    - When direct P2P is unavailable (e.g. restrictive enterprise firewalls) or when asynchronous delivery is needed, files can be staged decentralized on IPFS.
@@ -25,7 +25,7 @@ FREEHOLE uses a hybrid architecture designed for speed, privacy, and reliability
 
 4. **🔒 End-to-End Encryption (E2EE)**:
    - All files are encrypted client-side using **AES-256-GCM** with **PBKDF2-HMAC-SHA-256** (100,000 iterations) key derivation.
-   - The human-readable sync code (e.g., `82-gentle-bird`, randomly generated as `number-adjective-noun` — not BIP39) serves as both the rendezvous key and the decryption key. Relays and network peers never see plaintext or filenames.
+   - The sync code (e.g., `k7mq-2xwd-9fhr-t4pn`, 80 random bits) serves as both the rendezvous key and the decryption key. Relays and network peers never see plaintext or filenames.
 
 5. **🏎️ Local Discovery (LAN)**:
    - Automatic local peer discovery on local networks using UDP Multicast.
@@ -38,8 +38,8 @@ FREEHOLE uses a hybrid architecture designed for speed, privacy, and reliability
 - ⚡ **Wire-Speed P2P**: Direct WebRTC DataChannel streaming without intermediaries.
 - ☁️ **Decentralized Relay**: Seamless fallback to IPFS via [scobru/delay](https://github.com/scobru/delay).
 - 📦 **Shared Universal Core**: Identical crypto, WebRTC, and signaling logic across CLI and Browser.
-- 🔗 **Human-Readable Sync Codes**: Easy-to-share random `number-adjective-noun` codes (e.g., `42-brave-fire`, not BIP39).
-- 🔄 **Auto Cleanup**: Relay staging automatically requests unpinning after transfer completion.
+- 🔗 **Short Sync Codes**: 16 characters without look-alike letters (e.g., `k7mq-2xwd-9fhr-t4pn`).
+- 🔄 **Auto Cleanup**: The relay unpins staged files when the receiver confirms, or after 24 hours.
 
 ---
 
@@ -75,7 +75,7 @@ npx github:scobru/freehole send <file-path>
 | `--freenet`, `--fn` | | Send or receive via decentralized Freenet chunk contracts (serverless, async). | `false` |
 | `--p2p` | | Use direct WebRTC DataChannel streaming. | `true` (Default) |
 | `--ipfs`, `--relay` | | Send via IPFS relay instead of direct P2P. | `false` |
-| `--url <url>` | `-u` | Custom IPFS relay URL. | `https://delay.scobrudot.dev` |
+| `--url <url>` | `-u` | Relay URL for P2P and IPFS, the same for sender and receiver. | `https://delay.scobrudot.dev` |
 | `--token <token>` | `-t` | Bearer authentication token for IPFS relay upload. | `shogun2025` |
 
 ### Examples
@@ -83,18 +83,19 @@ npx github:scobru/freehole send <file-path>
 ```bash
 # 1. Sovereign transfer over Freenet (Chunk contracts, async, serverless)
 fh send archive.zip --freenet
-fh receive 92-brave-wave --freenet
+fh receive p3vn-8ktz-1wqe-6hyr --freenet
 
 # 2. Direct WebRTC P2P transfer (Recommended, high speed)
 fh send my-video.mp4
-fh receive 82-gentle-bird
+fh receive k7mq-2xwd-9fhr-t4pn
 
 # 3. Staged transfer via IPFS relay (scobru/delay)
 fh send backup.zip --ipfs
-fh receive 14-calm-wave
+fh receive x5gb-0rcj-7msd-2fva
 
 # 4. Using a custom IPFS relay
 fh send document.pdf --ipfs -u https://my-relay.example.com -t my_secret_token
+fh receive x5gb-0rcj-7msd-2fva -u https://my-relay.example.com
 ```
 
 ---
@@ -156,7 +157,7 @@ wormhole/
 │   ├── src/
 │   │   ├── shared/
 │   │   │   ├── freenet.js       # Freenet chunking, BLAKE3 addressing, AES-256-GCM & Reed-Solomon FEC
-│   │   │   └── wormhole-core.js # UNIVERSAL CORE (Crypto, WebRTC DataChannel, ZEN Signaling, IPFS)
+│   │   │   └── wormhole-core.js # UNIVERSAL CORE (Crypto, WebRTC DataChannel, Relay Rendezvous, IPFS)
 │   │   ├── main.js           # Frontend Logic & UI Controller
 │   │   └── core-proxy.js     # Browser alias resolution
 │   ├── styles/
@@ -174,22 +175,22 @@ FREEHOLE works out of the box with zero configuration, using preconfigured defau
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `VITE_RELAY_URL` | URL of the IPFS relay backend ([scobru/delay](https://github.com/scobru/delay)). | `https://delay.scobrudot.dev` |
+| `VITE_RELAY_URL` | URL of the relay backend ([scobru/delay](https://github.com/scobru/delay)). | `https://delay.scobrudot.dev` |
 | `VITE_AUTH_TOKEN` | Bearer token for authorized upload to the relay. | `shogun2025` |
 
 ### Companion Project: [scobru/delay](https://github.com/scobru/delay)
 The IPFS relay backend is powered by **[scobru/delay](https://github.com/scobru/delay)**, a lightweight IPFS upload and pinning microservice that supports:
 - Chunked file ingestion (`POST /api/v1/ipfs/upload`)
 - Direct streaming download (`GET /api/v1/ipfs/cat/:cid`)
-- Temporary cache management and unpinning (`POST /api/v1/ipfs/pin/rm`)
+- Rendezvous between sender and receiver, with unpinning on receipt or expiry (`/api/v1/wormhole/:id`)
 
 ---
 
 ## 🛡️ Security & Privacy
 
-1. **Zero-Knowledge Architecture**: The signaling network (ZEN) and the IPFS relay ([scobru/delay](https://github.com/scobru/delay)) only see encrypted bytes. They have no access to filenames, content, or keys.
-2. **Ephemeral Signaling**: Signaling keys and metadata on ZEN expire naturally or are cleaned up upon transfer completion.
-3. **Automatic Cache Purge**: When using `--ipfs`, completing the download automatically triggers an unpin request to the [delay](https://github.com/scobru/delay) relay.
+1. **Zero-Knowledge Architecture**: The relay ([scobru/delay](https://github.com/scobru/delay)) only sees encrypted bytes and a hash of the sync code.
+2. **Ephemeral Signaling**: Rendezvous messages on the relay expire after 24 hours.
+3. **Automatic Cache Purge**: When using `--ipfs`, the [delay](https://github.com/scobru/delay) relay unpins the file when the download completes.
 
 ---
 

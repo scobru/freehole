@@ -21,15 +21,12 @@ function stubNodeModules() {
     enforce: 'pre',
     resolveId(id) {
       const cleanId = id.replace(/\\/g, '/');
-      if (cleanId.includes('lib/service.js') || cleanId.includes('lib/xdg.js')) {
-        return '\0zen-service-stub';
-      }
       if (nodeBuiltins.includes(cleanId) || nodeBuiltins.includes(id)) {
         return '\0node-stub';
       }
     },
     load(id) {
-      if (id === '\0zen-service-stub' || id === '\0node-stub') {
+      if (id === '\0node-stub') {
         return 'export default {}; export const fileURLToPath = () => ""; export const dirname = () => "";';
       }
     },

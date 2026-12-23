@@ -41,7 +41,7 @@ try {
   // Test 1: Mnemonic code generation and key derivation
   console.log('1. Mnemonic Code & Parameter Derivation:');
   const code = generateCode();
-  assert.ok(/^\d+-[a-z]+-[a-z]+$/.test(code), 'Generated mnemonic code matches format (e.g. 82-gentle-bird)');
+  assert.match(code, /^[0-9a-hjkmnp-tv-z]{4}(-[0-9a-hjkmnp-tv-z]{4}){3}$/, 'Generated code matches format (e.g. k7mq-2xwd-9fhr-t4pn)');
   console.log(`   Sample code: ${code}`);
 
   const params = deriveChannelParams(code);
