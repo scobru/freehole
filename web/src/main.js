@@ -12,10 +12,6 @@ const RELAY_URL =
   import.meta.env.VITE_RELAY_URL && import.meta.env.VITE_RELAY_URL !== 'undefined'
     ? import.meta.env.VITE_RELAY_URL
     : 'https://delay.scobrudot.dev';
-const AUTH_TOKEN =
-  import.meta.env.VITE_AUTH_TOKEN && import.meta.env.VITE_AUTH_TOKEN !== 'undefined'
-    ? import.meta.env.VITE_AUTH_TOKEN
-    : 'shogun2025';
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
 export function isFreenetEnvironment() {
@@ -382,7 +378,6 @@ async function sendFile() {
       size: state.selectedFile.size,
       type: state.selectedFile.type,
       relayUrl: RELAY_URL,
-      authToken: AUTH_TOKEN,
       lastModified: state.selectedFile.lastModified,
       mode: selectedMode,
     });

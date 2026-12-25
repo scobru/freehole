@@ -45,10 +45,9 @@ for (const p of envPaths) {
 }
 
 const DEFAULT_RELAY_URL = 'https://delay.scobrudot.dev';
-const DEFAULT_AUTH_TOKEN = 'shogun2025';
 
 const RELAY_URL = process.env.VITE_RELAY_URL || DEFAULT_RELAY_URL;
-const AUTH_TOKEN = process.env.VITE_AUTH_TOKEN || DEFAULT_AUTH_TOKEN;
+const AUTH_TOKEN = process.env.VITE_AUTH_TOKEN;
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
 class WormholeCLI {
@@ -469,7 +468,7 @@ async function main() {
     console.log('  --p2p                        Send via direct WebRTC P2P (default)');
     console.log('  --ipfs, --relay              Send via IPFS relay instead of direct P2P');
     console.log('  -u, --url <url>              Relay URL, same for sender and receiver (default: from .env or https://delay.scobrudot.dev)');
-    console.log('  -t, --token <token>          Specify IPFS relay Bearer token (default: from .env or shogun2025)');
+    console.log('  -t, --token <token>          Bearer token, only for a private IPFS relay (default: from .env)');
     return;
   }
 

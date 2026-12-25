@@ -76,7 +76,7 @@ npx github:scobru/freehole send <file-path>
 | `--p2p` | | Use direct WebRTC DataChannel streaming. | `true` (Default) |
 | `--ipfs`, `--relay` | | Send via IPFS relay instead of direct P2P. | `false` |
 | `--url <url>` | `-u` | Relay URL for P2P and IPFS, the same for sender and receiver. | `https://delay.scobrudot.dev` |
-| `--token <token>` | `-t` | Bearer authentication token for IPFS relay upload. | `shogun2025` |
+| `--token <token>` | `-t` | Bearer token, only for an IPFS relay that requires one. | _(none)_ |
 
 ### Examples
 
@@ -176,7 +176,9 @@ FREEHOLE works out of the box with zero configuration, using preconfigured defau
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `VITE_RELAY_URL` | URL of the relay backend ([scobru/delay](https://github.com/scobru/delay)). | `https://delay.scobrudot.dev` |
-| `VITE_AUTH_TOKEN` | Bearer token for authorized upload to the relay. | `shogun2025` |
+| `VITE_AUTH_TOKEN` | CLI only: bearer token for a relay that requires one. | _(none)_ |
+
+The web app never sends a token, because anything built into a public site is public. Its relay must accept uploads without one: on [scobru/delay](https://github.com/scobru/delay), set `PUBLIC_UPLOADS=true`.
 
 ### Companion Project: [scobru/delay](https://github.com/scobru/delay)
 The IPFS relay backend is powered by **[scobru/delay](https://github.com/scobru/delay)**, a lightweight IPFS upload and pinning microservice that supports:

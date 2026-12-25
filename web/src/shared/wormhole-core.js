@@ -680,11 +680,6 @@ export class WormholeCore {
     }
 
     // Default: IPFS Relay mode
-    const targetToken =
-      authToken && authToken !== 'undefined'
-        ? authToken
-        : 'shogun2025';
-
     this.onStatusChange({
       code,
       status: WormholeStatus.CHECKING_RELAY,
@@ -719,9 +714,7 @@ export class WormholeCore {
 
       const response = await fetch(`${relay}/api/v1/ipfs/upload`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${targetToken}`,
-        },
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
         body: formData,
       });
 
@@ -771,7 +764,7 @@ export class WormholeCore {
         encryption: encryptionMetadata,
       };
 
-      await sendMessage(url, code, transferData, { cid: ipfsHash, token: targetToken });
+      await sendMessage(url, code, transferData, { cid: ipfsHash, token: authToken });
 
       this.onStatusChange({
         code,
