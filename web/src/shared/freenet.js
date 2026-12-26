@@ -19,7 +19,11 @@ import {
 import { ContractCodeT } from '@freenetorg/freenet-stdlib/common';
 import { RelatedContractsT } from '@freenetorg/freenet-stdlib/client-request';
 import { blake3 } from '@noble/hashes/blake3.js';
+import { sha512 } from '@noble/hashes/sha2.js';
+import * as ed25519 from '@noble/ed25519';
 import { encodeFEC, decodeFEC, regenerateShard } from 'freenet-blob';
+
+ed25519.hashes.sha512 = sha512;
 
 export { encodeFEC, decodeFEC, regenerateShard };
 
@@ -420,9 +424,56 @@ export async function getChunk(addr, timeoutMs = GET_TIMEOUT_MS) {
 }
 
 // ---------------------------------------------------------------- Channel & Manifest
-export function deriveChannelParams(code) {
+function bytesToHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function deriveChannelSigningKey(code) {
   const text = new TextEncoder().encode(`wormhole-channel-v1:${code.trim().toLowerCase()}`);
   return blake3(text);
+}
+
+export function deriveChannelParams(code) {
+  const sk = deriveChannelSigningKey(code);
+  return ed25519.getPublicKey(sk);
+}
+
+export function signChannelState(code, stateData) {
+  const sk = deriveChannelSigningKey(code);
+  const enc = new TextEncoder();
+  const signed = { ...stateData };
+
+  if (signed.manifest !== undefined && signed.manifest !== null) {
+    const updatedAt = signed.updated_at ?? Date.now();
+    signed.updated_at = updatedAt;
+    const msg = enc.encode(`wormhole-channel-v1:manifest:${updatedAt}:${signed.manifest}`);
+    signed.manifest_sig = bytesToHex(ed25519.sign(msg, sk));
+  }
+
+  if (signed.offer !== undefined && signed.offer !== null) {
+    const offerUpdatedAt = signed.offer_updated_at ?? signed.updated_at ?? Date.now();
+    signed.offer_updated_at = offerUpdatedAt;
+    const msg = enc.encode(`wormhole-channel-v1:offer:${offerUpdatedAt}:${signed.offer}`);
+    signed.offer_sig = bytesToHex(ed25519.sign(msg, sk));
+  }
+
+  if (signed.answer !== undefined && signed.answer !== null) {
+    const answerUpdatedAt = signed.answer_updated_at ?? signed.updated_at ?? Date.now();
+    signed.answer_updated_at = answerUpdatedAt;
+    const msg = enc.encode(`wormhole-channel-v1:answer:${answerUpdatedAt}:${signed.answer}`);
+    signed.answer_sig = bytesToHex(ed25519.sign(msg, sk));
+  }
+
+  if (Array.isArray(signed.candidates) && signed.candidates.length > 0) {
+    const candidateSigs = { ...(signed.candidate_sigs || {}) };
+    for (const c of signed.candidates) {
+      const msg = enc.encode(`wormhole-channel-v1:candidate:${c}`);
+      candidateSigs[c] = bytesToHex(ed25519.sign(msg, sk));
+    }
+    signed.candidate_sigs = candidateSigs;
+  }
+
+  return signed;
 }
 
 export async function getChannelKey(code) {
@@ -446,7 +497,8 @@ export async function publishChannel(code, stateData, options = {}) {
   const { code: wasmCode, codeHash } = await getChannelWasm();
   const params = deriveChannelParams(code);
   const key = await getChannelKey(code);
-  const jsonBytes = Array.from(new TextEncoder().encode(JSON.stringify(stateData)));
+  const signedState = signChannelState(code, stateData);
+  const jsonBytes = Array.from(new TextEncoder().encode(JSON.stringify(signedState)));
 
   for (let attempt = 1; ; attempt++) {
     try {

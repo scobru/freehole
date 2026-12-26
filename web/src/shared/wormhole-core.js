@@ -305,6 +305,12 @@ function generateCode() {
   return chars.match(/.{4}/g).join('-');
 }
 
+function isValidSyncCode(syncCode) {
+  if (typeof syncCode !== 'string') return false;
+  const normalized = syncCode.trim().toLowerCase();
+  return /^[a-z0-9]{1,32}(-[a-z0-9]{1,32}){0,7}$/.test(normalized) && normalized.length <= 64;
+}
+
 // ---------------------------------------------------------------- Rendezvous on the relay
 const DEFAULT_RELAY_URL = 'https://delay.scobrudot.dev';
 
@@ -802,7 +808,16 @@ export class WormholeCore {
   }
 
   async receive(syncCode, relayUrl, mode = 'auto') {
-    const code = syncCode.trim().toLowerCase();
+    const code = typeof syncCode === 'string' ? syncCode.trim().toLowerCase() : '';
+    if (!isValidSyncCode(code)) {
+      const err = new Error('Invalid sync code format.');
+      this.onStatusChange({
+        code: '',
+        status: WormholeStatus.ERROR,
+        message: err.message,
+      });
+      throw err;
+    }
     if (mode === 'freenet') {
       try {
         const fileData = await receiveViaFreenet(code, {
@@ -1127,6 +1142,7 @@ export class WormholeCore {
 // Export utility functions for use in environment-specific code
 export {
   generateCode,
+  isValidSyncCode,
   base64ToChunks,
   sendViaFreenet,
   receiveViaFreenet,

@@ -1,4 +1,4 @@
-import { WormholeCore, WormholeStatus } from '@wormhole/core';
+import { WormholeCore, WormholeStatus, isValidSyncCode } from '@wormhole/core';
 import { isFreenetLocation } from './shared/freenet.js';
 import {
   canUseShellDownload,
@@ -196,7 +196,18 @@ function wireEventListeners() {
         const btn = document.createElement('button');
         btn.className =
           'btn btn-outline border-zinc-700 text-zinc-200 hover:bg-zinc-800 hover:border-zinc-600 justify-start text-left w-full h-auto py-2.5';
-        btn.innerHTML = `<div class="truncate"><span class="font-semibold text-sm">${track.title}</span><br/><span class="text-xs text-zinc-400">${track.artist}</span></div>`;
+        const trackContainer = document.createElement('div');
+        trackContainer.className = 'truncate';
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'font-semibold text-sm';
+        titleSpan.textContent = track.title ?? '';
+        const artistSpan = document.createElement('span');
+        artistSpan.className = 'text-xs text-zinc-400';
+        artistSpan.textContent = track.artist ?? '';
+        trackContainer.appendChild(titleSpan);
+        trackContainer.appendChild(document.createElement('br'));
+        trackContainer.appendChild(artistSpan);
+        btn.appendChild(trackContainer);
         btn.onclick = async () => {
           elements.labModal.close();
           showStatus('send', 'info', `Downloading track: ${track.title}...`);
@@ -335,7 +346,14 @@ function handleFileSelect(file) {
 
   const metaRow = document.createElement('div');
   metaRow.className = 'flex items-center gap-2 text-[11px] text-zinc-400 mt-0.5';
-  metaRow.innerHTML = `<span>${formattedSize}</span> &bull; <span class="font-mono">${file.type || 'Generic file'}</span>`;
+  const sizeSpan = document.createElement('span');
+  sizeSpan.textContent = formattedSize;
+  const typeSpan = document.createElement('span');
+  typeSpan.className = 'font-mono';
+  typeSpan.textContent = file.type || 'Generic file';
+  metaRow.appendChild(sizeSpan);
+  metaRow.appendChild(document.createTextNode(' \u2022 '));
+  metaRow.appendChild(typeSpan);
 
   textWrapper.appendChild(nameEl);
   textWrapper.appendChild(metaRow);
@@ -429,6 +447,11 @@ async function connectToSender() {
 
   if (!code) {
     showStatus('receive', 'error', 'Please enter a sync code.');
+    return;
+  }
+
+  if (!isValidSyncCode(code)) {
+    showStatus('receive', 'error', 'Invalid sync code format. Expected e.g. k7mq-2xwd-9fhr-t4pn.');
     return;
   }
 
@@ -607,7 +630,10 @@ function showStatus(tab, type, message, fecReport = null, downloadInfo = null) {
 
   const headerDiv = document.createElement('div');
   headerDiv.className = 'flex items-center gap-2.5';
-  headerDiv.innerHTML = `${iconSvg}<span>${message}</span>`;
+  headerDiv.innerHTML = iconSvg;
+  const messageSpan = document.createElement('span');
+  messageSpan.textContent = message ?? '';
+  headerDiv.appendChild(messageSpan);
   alertDiv.appendChild(headerDiv);
 
   if (fecReport) {

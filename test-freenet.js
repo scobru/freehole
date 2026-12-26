@@ -21,7 +21,9 @@ import {
   _setWsApiFactoryForTesting,
   encodeFEC,
   decodeFEC,
+  signChannelState,
 } from './web/src/shared/freenet.js';
+import * as ed25519 from '@noble/ed25519';
 import {
   SHELL_DOWNLOAD_MAX_BYTES,
   REVOKE_DELAY_MS,
@@ -33,7 +35,7 @@ import {
   triggerShellDownload,
   triggerAnchorDownload,
 } from './web/src/shared/browser-download.js';
-import { generateCode } from './web/src/shared/wormhole-core.js';
+import { generateCode, isValidSyncCode } from './web/src/shared/wormhole-core.js';
 
 console.log('🧪 Starting Wormhole Freenet Test Suite...\n');
 
@@ -643,6 +645,67 @@ try {
     await resetSocket(0);
   }
   console.log('   ✅ Legacy base64url manifest & browser atob/btoa compatibility verified.\n');
+
+  // Test 10: Security regressions (AGENT-001 sync code validation & FH-01/FH-02 channel signatures)
+  console.log('10. Security Regressions (Sync Code Validation & Channel Signatures):');
+  assert.equal(isValidSyncCode(code), true, 'generated sync code passes validation');
+  assert.equal(isValidSyncCode('AAAA-BBBB-CCCC-DDDD'), true, 'uppercase sync code passes validation');
+  assert.equal(
+    isValidSyncCode('<img src=x onerror=alert(document.domain)>'),
+    false,
+    'HTML/XSS payload rejected by sync code validation'
+  );
+  assert.equal(isValidSyncCode(''), false, 'empty sync code rejected');
+
+  const signedState = signChannelState(code, {
+    manifest: '{"iv":"test","data":"cipher"}',
+    updated_at: 1700000000000,
+    offer: 'sdp-offer',
+    offer_updated_at: 1700000000001,
+    answer: 'sdp-answer',
+    answer_updated_at: 1700000000002,
+    candidates: ['cand-1'],
+  });
+  const pubKey = deriveChannelParams(code);
+  const enc = new TextEncoder();
+  const hexToBytes = (h) => Uint8Array.from(h.match(/.{2}/g).map((b) => parseInt(b, 16)));
+  assert.equal(
+    await ed25519.verifyAsync(
+      hexToBytes(signedState.manifest_sig),
+      enc.encode(`wormhole-channel-v1:manifest:${signedState.updated_at}:${signedState.manifest}`),
+      pubKey
+    ),
+    true,
+    'manifest signature verifies against derived channel public key'
+  );
+  assert.equal(
+    await ed25519.verifyAsync(
+      hexToBytes(signedState.offer_sig),
+      enc.encode(`wormhole-channel-v1:offer:${signedState.offer_updated_at}:${signedState.offer}`),
+      pubKey
+    ),
+    true,
+    'offer signature verifies against derived channel public key'
+  );
+  assert.equal(
+    await ed25519.verifyAsync(
+      hexToBytes(signedState.answer_sig),
+      enc.encode(`wormhole-channel-v1:answer:${signedState.answer_updated_at}:${signedState.answer}`),
+      pubKey
+    ),
+    true,
+    'answer signature verifies against derived channel public key'
+  );
+  assert.equal(
+    await ed25519.verifyAsync(
+      hexToBytes(signedState.candidate_sigs['cand-1']),
+      enc.encode('wormhole-channel-v1:candidate:cand-1'),
+      pubKey
+    ),
+    true,
+    'candidate signature verifies against derived channel public key'
+  );
+  console.log('   ✅ Sync code validation and Ed25519 channel signatures verified.\n');
 
   console.log('🎉 All Wormhole Freenet tests passed successfully!\n');
 } catch (err) {

@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@freenetorg/freenet-stdlib": "^0.4.0",
+    "@noble/ed25519": "^3.3.0",
     "@noble/hashes": "^2.4.0",
     "freenet-blob": "https://github.com/scobru/freenet-blob",
     "vercel": "^48.9.0",

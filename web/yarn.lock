@@ -362,6 +362,11 @@
   dependencies:
     "@tybys/wasm-util" "^0.10.3"
 
+"@noble/ed25519@^3.3.0":
+  version "3.3.0"
+  resolved "https://registry.yarnpkg.com/@noble/ed25519/-/ed25519-3.3.0.tgz#8b47d81f6d65f7d491367cd2da0f54f5f7f3ab0d"
+  integrity sha512-cnL66ozGwxl0KJqFXpcJ4xqsdl0wlYhqRFqcBlq4rqc/OTJKA6iTW/X9zk1gw1k2OBS+n2ItflVn7+MoiKRYjA==
+
 "@noble/hashes@^2.4.0":
   version "2.4.0"
   resolved "https://registry.npmjs.org/@noble/hashes/-/hashes-2.4.0.tgz"
